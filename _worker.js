@@ -5,7 +5,7 @@ const MEDIA_TYPES = new Map([
   ['gif',  { mime: 'image/gif', matches: s => /^GIF8[79]a/.test(s) }],
   ['webp', { mime: 'image/webp', matches: s => s.startsWith('RIFF') && s.slice(8, 12) === 'WEBP' }],
   ['bmp',  { mime: 'image/bmp', matches: s => s.startsWith('BM') }],
-  ['svg',  { mime: 'image/svg+xml', matches: s => /^(?:\xef\xbb\xbf)?\s*(?:(?:<\?xml[^>]*>|<!--[\s\S]*?-->|<!DOCTYPE svg[^>]*>)\s*)*<svg[\s>]/i.test(s) }],
+  ['svg',  { mime: 'image/svg+xml', matches: isSvgHeader }],
   ['mp4',  { mime: 'video/mp4', matches: s => s.slice(4, 8) === 'ftyp' }],
   ['avi',  { mime: 'video/x-msvideo', matches: s => s.startsWith('RIFF') && s.slice(8, 12) === 'AVI ' }],
   ['mov',  { mime: 'video/quicktime', matches: s => ['ftyp', 'moov', 'wide', 'mdat', 'free'].includes(s.slice(4, 8)) }],
@@ -24,10 +24,31 @@ const MAX_UPLOAD_MB = 20;
 // 为数据库写入和全局清理预留调用次数，一页可在单次请求中删除。
 const PAGE_SIZE = 48;
 
+function isSvgHeader(header) {
+  let text = header.replace(/^\xef\xbb\xbf/, '').trimStart();
+  // 逐个消费 XML 声明和注释，避免重复匹配同一段注释。
+  while (text) {
+    const prefix = /^(?:<\?xml[^>]*\?>|<!--[\s\S]*?-->|<!DOCTYPE svg[^>]*>)/i.exec(text);
+    if (!prefix) break;
+    text = text.slice(prefix[0].length).trimStart();
+  }
+  return /^<svg(?:[\s>]|\/>)/i.test(text);
+}
+
+function mediaHost(value) {
+  const host = String(value ?? '').trim();
+  if (!host || /[\\/?#@\s]/.test(host)) return null;
+  try {
+    return new URL('https://' + host).host;
+  } catch {
+    return null;
+  }
+}
+
 function extractConfig(env) {
   const size = Number(env.MAX_SIZE_MB);
   return {
-    domain: env.DOMAIN?.toLowerCase(),
+    domain: mediaHost(env.DOMAIN),
     database: env.DATABASE,
     uploadUsername: env.UPLOAD_USERNAME,
     uploadPassword: env.UPLOAD_PASSWORD,
@@ -36,7 +57,7 @@ function extractConfig(env) {
     username: env.USERNAME,
     password: env.PASSWORD,
     adminPath: env.ADMIN_PATH || 'admin',
-    enableAuth: env.ENABLE_AUTH === 'true',
+    enableAuth: !['', 'false', '0'].includes(String(env.ENABLE_AUTH ?? '').trim().toLowerCase()),
     tgBotToken: env.TG_BOT_TOKEN,
     tgChatId: env.TG_CHAT_ID,
     maxSize: (Number.isInteger(size) && size > 0 ? Math.min(size, MAX_UPLOAD_MB) : MAX_UPLOAD_MB) * MB
@@ -113,10 +134,22 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-function cacheResponse(ctx, key, response) {
-  const copy = response.clone();
-  ctx.waitUntil(caches.default.put(key, copy).catch(() => {
-    console.warn('缓存写入失败', key.url);
+async function writeCache(key, response, database) {
+  await caches.default.put(key, response);
+  if (!database) return;
+  // 下载途中可能已删除该文件。仅在写入完成后核对映射，命中时不查库。
+  let exists;
+  try {
+    const path = new URL(key.url).pathname;
+    exists = await database.prepare('SELECT 1 FROM media WHERE path = ?').bind(path).first();
+  } finally {
+    if (!exists) await caches.default.delete(key);
+  }
+}
+
+function cacheResponse(ctx, key, response, database) {
+  ctx.waitUntil(writeCache(key, response.clone(), database).catch(() => {
+    console.warn('缓存写入或核对失败', key.url);
   }));
   return response;
 }
@@ -129,12 +162,45 @@ async function readCache(key) {
   }
 }
 
+// 分块传输可能没有 Content-Length。限制解析器实际接收的字节，超限时立即停止读取。
+async function readPayload(request, method, limit) {
+  if (Number(request.headers.get('Content-Length')) > limit) return { tooLarge: true };
+  if (!request.body) return {};
+  const reader = request.body.getReader();
+  let size = 0;
+  const stream = new ReadableStream({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) return controller.close();
+      size += value.byteLength;
+      if (size > limit) {
+        controller.error(new RangeError('请求体过大'));
+        return reader.cancel();
+      }
+      controller.enqueue(value);
+    },
+    cancel(reason) { return reader.cancel(reason); }
+  });
+  const body = new Response(stream, { headers: request.headers });
+  try {
+    return { value: await body[method]() };
+  } catch {
+    return { tooLarge: size > limit };
+  }
+}
+
 export default {
   async fetch(request, env, ctx) {
     try {
       const urlObj = new URL(request.url);
       const pathname = urlObj.pathname.replace(/\/+$/, '') || '/';
       const config = extractConfig(env);
+      const write = pathname === '/upload' || pathname === '/delete-images';
+      if (write ? request.method !== 'POST' : !['GET', 'HEAD'].includes(request.method)) {
+        return new Response('Method Not Allowed', {
+          status: 405, headers: { Allow: write ? 'POST' : 'GET, HEAD' }
+        });
+      }
 
       switch (pathname) {
         case '/':
@@ -142,17 +208,12 @@ export default {
         case `/${config.adminPath}`:
           return await handleAdminRequest(request, config);
         case '/upload':
-          return request.method === 'POST'
-            ? await handleUploadRequest(request, config)
-            : new Response('Method Not Allowed', { status: 405 });
+          return await handleUploadRequest(request, config);
         case '/bing-images':
-          return await handleBingImagesRequest(ctx);
+          return await handleBingImagesRequest(urlObj.origin, ctx);
         case '/delete-images':
           return await handleDeleteImagesRequest(request, config);
         default:
-          if (!['GET', 'HEAD'].includes(request.method)) {
-            return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
-          }
           if (!/^\/[^/]+\.[a-z0-9]+$/i.test(urlObj.pathname) || !MEDIA_TYPES.has(getFileExtension(request.url))) {
             return new Response('资源不存在', { status: 404 });
           }
@@ -205,16 +266,16 @@ async function handleUploadRequest(request, config) {
   if (!canUpload(request, config)) {
     return unauthorizedResponse();
   }
+  if (!config.domain || typeof config.database?.prepare !== 'function' || !config.tgBotToken || !config.tgChatId) {
+    return jsonResponse({ error: '上传配置不完整，请检查域名、数据库和 Telegram 配置' }, 500);
+  }
 
   // multipart 边界和文件名也计入请求长度，解析后仍需验证实际文件大小。
   const tooLarge = () => jsonResponse({ error: `文件大小超过${config.maxSize / MB}MB限制` }, 413);
-  if (Number(request.headers.get('Content-Length')) > config.maxSize + 64 * 1024) return tooLarge();
-  let file;
-  try {
-    file = (await request.formData()).get('file');
-  } catch {
-    return jsonResponse({ error: '无法解析上传表单' }, 400);
-  }
+  const form = await readPayload(request, 'formData', config.maxSize + 64 * 1024);
+  if (form.tooLarge) return tooLarge();
+  if (!form.value) return jsonResponse({ error: '无法解析上传表单' }, 400);
+  const file = form.value.get('file');
   if (!file || typeof file === 'string' || !file.size) return jsonResponse({ error: '缺少文件或文件为空' }, 400);
   if (file.size > config.maxSize) return tooLarge();
 
@@ -265,6 +326,19 @@ function unsatisfiable(size) {
   return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
 }
 
+// 只接受与文件元数据和请求区间相符的响应，并取得实际应返回的长度。
+function mediaLength(response, range, size) {
+  if (!response.body) return null;
+  const contentRange = response.headers.get('Content-Range');
+  if (response.status === 200 && !contentRange) return size;
+  if (response.status !== 206 || !range) return null;
+  const part = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(contentRange);
+  if (!part) return null;
+  const [start, end, total] = part.slice(1).map(Number);
+  if (total !== size || start !== range.start || end < start || end > range.end) return null;
+  return end - start + 1;
+}
+
 // 上游忽略 Range 时逐块跳过前缀，读完所需字节即停止下载。
 function partialResponse(response, range) {
   const { start, end, size } = range;
@@ -305,6 +379,7 @@ function clientMedia(response) {
 }
 
 async function handleImageRequest(request, config, ctx) {
+  if (!config.domain) return jsonResponse({ error: '请检查 DOMAIN 配置' }, 500);
   const url = new URL(request.url);
   const ext = getFileExtension(url.pathname);
   const requestedUrl = `https://${config.domain}${url.pathname}`;
@@ -337,13 +412,12 @@ async function handleImageRequest(request, config, ctx) {
     } });
   }
 
+  const knownRange = parseRange(range, result.file_size);
+  if (knownRange && knownRange.start > knownRange.end) return unsatisfiable(result.file_size);
   const info = await telegramRequest(config, 'getFile?file_id=' + encodeURIComponent(result.file_id));
   if (info.error) return info.error;
   const filePath = info.result.file_path;
   if (!filePath) return new Response('获取文件路径失败', { status: 502 });
-  const fileSize = info.result.file_size || result.file_size;
-  const knownRange = parseRange(range, fileSize);
-  if (knownRange && knownRange.start > knownRange.end) return unsatisfiable(knownRange.size);
   let response;
   try {
     response = await fetch(`https://api.telegram.org/file/bot${config.tgBotToken}/${filePath}`, {
@@ -353,12 +427,13 @@ async function handleImageRequest(request, config, ctx) {
   } catch {
     return new Response('文件服务暂时不可用', { status: 502 });
   }
-  if (response.status === 416 && range) {
-    const headers = new Headers();
-    if (response.headers.has('Content-Range')) headers.set('Content-Range', response.headers.get('Content-Range'));
-    return new Response(null, { status: 416, headers });
+  const length = mediaLength(response, knownRange, result.file_size);
+  const declared = response.headers.get('Content-Length');
+  if (!length || (declared !== null && Number(declared) !== length)) {
+    response.body?.cancel().catch(() => {});
+    if (response.status === 416 && range) return unsatisfiable(result.file_size);
+    return new Response('获取文件内容失败', { status: 502 });
   }
-  if (![200, 206].includes(response.status) || !response.body) return new Response('获取文件内容失败', { status: 502 });
 
   const headers = new Headers({
     'Content-Type': result.mime_type,
@@ -375,21 +450,19 @@ async function handleImageRequest(request, config, ctx) {
     headers.set('Content-Disposition', 'inline');
   }
 
-  const media = new Response(response.body, { status: response.status, headers });
+  // 未声明长度的完整响应也要保持定长，才能对缓存命中的视频进行分段读取。
+  const body = declared === null && !(knownRange && response.status === 200)
+    ? response.body.pipeThrough(new FixedLengthStream(length))
+    : response.body;
+  headers.set('Content-Length', String(length));
+  const media = new Response(body, { status: response.status, headers });
   if (media.status === 206) return clientMedia(media);
-  const part = parseRange(range, Number(headers.get('Content-Length')) || fileSize);
-  if (part) {
-    if (part.start > part.end) {
-      media.body.cancel().catch(() => {});
-      return unsatisfiable(part.size);
-    }
-    return clientMedia(partialResponse(media, part));
-  }
+  if (knownRange) return clientMedia(partialResponse(media, knownRange));
 
   const ttl = config.zoneId && config.purgeToken ? CACHE_CONFIG.IMAGE : 300;
   media.headers.set('Cache-Control', `public, max-age=${ttl}`);
   media.headers.set('Cache-Tag', mediaTag(requestedUrl));
-  return clientMedia(cacheResponse(ctx, cacheKey, media));
+  return clientMedia(cacheResponse(ctx, cacheKey, media, config.database));
 }
 
 function mediaTag(url) {
@@ -419,11 +492,10 @@ async function handleDeleteImagesRequest(request, config) {
   if (!authenticate(request, config.username, config.password)) {
     return unauthorizedResponse();
   }
-  if (request.method !== 'POST') {
-    return new Response('Method Not Allowed', { status: 405 });
-  }
+  if (!config.domain) return jsonResponse({ error: '请检查 DOMAIN 配置' }, 500);
 
-  const keys = await request.json().catch(() => null);
+  const { value: keys, tooLarge } = await readPayload(request, 'json', 64 * 1024);
+  if (tooLarge) return jsonResponse({ error: '删除请求过大' }, 413);
   if (!Array.isArray(keys) || !keys.length || keys.length > PAGE_SIZE) {
     return jsonResponse({ error: `每次需选择 1 至 ${PAGE_SIZE} 项` }, 400);
   }
@@ -450,12 +522,14 @@ async function handleDeleteImagesRequest(request, config) {
   }
 }
 
-async function handleBingImagesRequest(ctx) {
-  const cacheKey = new Request('https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=5');
+async function handleBingImagesRequest(origin, ctx) {
+  const cacheKey = new Request(origin + '/bing-images');
   const cachedResponse = await readCache(cacheKey);
   if (cachedResponse) return cachedResponse;
 
-  const res = await fetch(cacheKey, { signal: AbortSignal.timeout(6000) });
+  const res = await fetch('https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=5', {
+    signal: AbortSignal.timeout(6000)
+  });
   if (!res.ok) {
     return new Response('请求 Bing API 失败', { status: res.status });
   }
@@ -1340,6 +1414,7 @@ async function handleAdminRequest(request, config) {
   if (!authenticate(request, config.username, config.password)) {
     return unauthorizedResponse();
   }
+  if (!config.domain) return jsonResponse({ error: '请检查 DOMAIN 配置' }, 500);
   const url = new URL(request.url);
   const requestedPage = Number(url.searchParams.get('page'));
   const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;

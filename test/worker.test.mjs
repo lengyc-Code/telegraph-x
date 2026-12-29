@@ -122,6 +122,46 @@ test('独立上传凭据不能访问管理和删除接口，管理员密码允�
   assert.equal((await request('/admin', { headers: admin })).status, 200);
 });
 
+test('布尔值和字符串均能正确启用验证，不完整的配置不会发送文件', async t => {
+  const { env, request, upload, calls } = fixture(t);
+  for (const value of [true, ' TRUE ', '1']) {
+    env.ENABLE_AUTH = value;
+    assert.equal((await request('/')).status, 401);
+    assert.equal((await upload()).status, 401);
+  }
+  env.ENABLE_AUTH = false;
+  for (const value of [undefined, 'https://bad.test', 'host/path']) {
+    env.DOMAIN = value;
+    assert.equal((await upload(new File(['GIF89a...'], 'sample.gif'))).status, 500);
+  }
+  env.DOMAIN = 'media.test';
+  env.DATABASE = 'DATABASE';
+  assert.equal((await upload(new File(['GIF89a...'], 'sample.gif'))).status, 500);
+  assert.equal(calls.length, 0);
+});
+
+test('无长度的分块上传在超限时停止读取，过大的删除请求也会被拒绝', async t => {
+  const { request, calls } = fixture(t, { MAX_SIZE_MB: '1' });
+  let cancelled = false;
+  let chunks = 0;
+  const body = new ReadableStream({
+    pull(controller) {
+      if (++chunks > 40) controller.close();
+      else controller.enqueue(new Uint8Array(64 * 1024));
+    },
+    cancel() { cancelled = true; }
+  });
+  const res = await request('/upload', {
+    method: 'POST', body, duplex: 'half',
+    headers: { 'Content-Type': 'multipart/form-data; boundary=example' }
+  });
+  assert.equal(res.status, 413);
+  assert.ok(cancelled && chunks < 40);
+  const deletion = await request('/delete-images', { method: 'POST', headers: admin, body: ' '.repeat(65537) });
+  assert.equal(deletion.status, 413);
+  assert.equal(calls.length, 0);
+});
+
 test('无效文件和超限请求在调用 Telegram 前终止', async t => {
   const { env, upload, calls } = fixture(t, { MAX_SIZE_MB: '1' });
   assert.equal((await upload()).status, 400);
@@ -195,6 +235,57 @@ test('缓存写入挂起或失败时仍立即返回文件', { timeout: 2000 }, a
   reject(new Error('模拟写入失败'));
   await Promise.all(writes);
   assert.equal(await result.text(), '0123456789');
+});
+
+test('下载尚在写缓存时删除文件，写入完成后链接不能重新可用', async t => {
+  const { request, seed, remove, cache, writes } = fixture(t);
+  seed();
+  const gate = Promise.withResolvers();
+  const put = caches.default.put;
+  caches.default.put = async (key, response) => {
+    await gate.promise;
+    await put(key, response);
+  };
+  try {
+    assert.equal(await (await request(path)).text(), '0123456789');
+    assert.equal((await remove([origin + path])).status, 200);
+  } finally {
+    gate.resolve();
+  }
+  await Promise.all(writes);
+  assert.equal(cache.size, 0);
+  assert.equal((await request(path)).status, 404);
+  assert.equal((await request(path, { method: 'HEAD' })).status, 404);
+});
+
+test('错误的分段和不完整的响应不写入缓存，越界请求不访问 Telegram', async t => {
+  const { request, seed, calls, writes } = fixture(t);
+  seed();
+  const range = Range => request(path, { headers: { Range } });
+  assert.equal((await range('bytes=10-')).status, 416);
+  assert.equal(calls.length, 0);
+  const mock = globalThis.fetch;
+  let options = { status: 206, headers: { 'Content-Range': 'bytes 2-4/10' } };
+  globalThis.fetch = async url => url.endsWith('.mp4') ? new Response('234', options) : mock(url);
+  assert.equal((await range('bytes=6-8')).status, 502);
+  assert.equal((await request(path)).status, 502);
+  options = { headers: { 'Content-Length': '3' } };
+  assert.equal((await request(path)).status, 502);
+  assert.equal(writes.length, 0);
+});
+
+test('完整回源未声明长度时，缓存仍能提供正确的后缀区间', async t => {
+  const { request, seed, writes } = fixture(t);
+  seed();
+  const mock = globalThis.fetch;
+  globalThis.fetch = async url => url.endsWith('.mp4') ? new Response('0123456789') : mock(url);
+  const res = await request(path);
+  assert.equal(await res.text(), '0123456789');
+  await Promise.all(writes);
+  const part = await request(path, { headers: { Range: 'bytes=-3' } });
+  assert.equal(part.status, 206);
+  assert.equal(part.headers.get('Content-Range'), 'bytes 7-9/10');
+  assert.equal(await part.text(), '789');
 });
 
 test('缓存命中与未命中均支持单段、后缀、开放结尾和越界请求', async t => {
