@@ -20,7 +20,11 @@ const CACHE_CONFIG = {
   API: 300
 };
 
+const MB = 1024 * 1024;
+const MAX_UPLOAD_MB = 20;
+
 function extractConfig(env) {
+  const size = Number(env.MAX_SIZE_MB);
   return {
     domain: env.DOMAIN,
     database: env.DATABASE,
@@ -30,7 +34,7 @@ function extractConfig(env) {
     enableAuth: env.ENABLE_AUTH === 'true',
     tgBotToken: env.TG_BOT_TOKEN,
     tgChatId: env.TG_CHAT_ID,
-    maxSize: (env.MAX_SIZE_MB ? parseInt(env.MAX_SIZE_MB, 10) : 20) * 1024 * 1024
+    maxSize: (Number.isInteger(size) && size > 0 ? Math.min(size, MAX_UPLOAD_MB) : MAX_UPLOAD_MB) * MB
   };
 }
 
@@ -81,11 +85,14 @@ function escapeHtml(text) {
 }
 
 function authenticate(request, username, password) {
+  if (!username || !password) return false;
   const authHeader = request.headers.get('Authorization');
   if (!authHeader || !authHeader.startsWith('Basic ')) return false;
   try {
-    const credentials = atob(authHeader.slice(6)).split(':');
-    return credentials[0] === username && credentials[1] === password;
+    const credentials = atob(authHeader.slice(6));
+    const separator = credentials.indexOf(':');
+    return separator > 0 && credentials.slice(0, separator) === username
+      && credentials.slice(separator + 1) === password;
   } catch {
     return false;
   }
@@ -95,8 +102,24 @@ function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+function cacheResponse(ctx, key, response) {
+  const copy = response.clone();
+  ctx.waitUntil(caches.default.put(key, copy).catch(() => {
+    console.warn('缓存写入失败', key.url);
+  }));
+  return response;
+}
+
+async function readCache(key) {
+  try {
+    return await caches.default.match(key);
+  } catch {
+    console.warn('缓存读取失败', key.url);
+  }
+}
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     try {
       const urlObj = new URL(request.url);
       const pathname = urlObj.pathname.replace(/\/+$/, '') || '/';
@@ -104,7 +127,7 @@ export default {
 
       switch (pathname) {
         case '/':
-          return await handleRootRequest(request, config);
+          return await handleRootRequest(request, config, ctx);
         case `/${config.adminPath}`:
           return await handleAdminRequest(request, config);
         case '/upload':
@@ -112,11 +135,17 @@ export default {
             ? await handleUploadRequest(request, config)
             : new Response('Method Not Allowed', { status: 405 });
         case '/bing-images':
-          return await handleBingImagesRequest();
+          return await handleBingImagesRequest(ctx);
         case '/delete-images':
           return await handleDeleteImagesRequest(request, config);
         default:
-          return await handleImageRequest(request, config);
+          if (!['GET', 'HEAD'].includes(request.method)) {
+            return new Response('Method Not Allowed', { status: 405, headers: { Allow: 'GET, HEAD' } });
+          }
+          if (!/^\/[^/]+\.[a-z0-9]+$/i.test(urlObj.pathname) || !ALLOWED_EXTENSIONS.has(getFileExtension(request.url))) {
+            return new Response('资源不存在', { status: 404 });
+          }
+          return await handleImageRequest(request, config, ctx);
       }
     } catch (err) {
       console.error('Unhandled error:', err && err.stack || err);
@@ -125,16 +154,15 @@ export default {
   }
 };
 
-async function handleRootRequest(request, config) {
+async function handleRootRequest(request, config, ctx) {
   if (config.enableAuth && !authenticate(request, config.username, config.password)) {
     return unauthorizedResponse();
   }
 
-  const cache = caches.default;
   const urlObj = new URL(request.url);
   const cacheKey = new Request(`${urlObj.origin}/`);
 
-  const cached = await cache.match(cacheKey);
+  const cached = await readCache(cacheKey);
   if (cached) return cached;
 
   const response = createCachedResponse(`
@@ -511,7 +539,11 @@ async function handleRootRequest(request, config) {
     let thumbnailData = [];
     let isCacheVisible = false;
     let enableCompression = true;
-    let uploadCache = JSON.parse(localStorage.getItem('uploadCache') || '[]');
+    const maxSize = ${config.maxSize};
+    const uploadCache = readHistory();
+    const pending = new Set();
+    const queue = [];
+    let active = 0;
 
     function showToast(message, type, duration) {
       type = type || 'info';
@@ -595,31 +627,48 @@ async function handleRootRequest(request, config) {
       }, 5000);
     }
 
-    async function calculateFileHash(file) {
-      const chunkSize = 1024 * 1024;
-      const chunk = file.size > chunkSize ? file.slice(0, chunkSize) : file;
-      const arrayBuffer = await chunk.arrayBuffer();
-      const hashBuffer = await crypto.subtle.digest('SHA-256', arrayBuffer);
-      const hashArray = Array.from(new Uint8Array(hashBuffer));
-      const hash = hashArray.map(function (b) { return b.toString(16).padStart(2, '0'); }).join('');
-      return hash + '-' + file.size + '-' + file.lastModified;
-    }
-
-    function getCachedData(hash) {
-      for (let i = 0; i < uploadCache.length; i++) {
-        if (uploadCache[i].hash === hash) return uploadCache[i];
-      }
-      return null;
-    }
-
-    function saveToLocalCache(url, fileName, fileHash) {
-      const timestamp = new Date().toLocaleString('zh-CN', { hour12: false });
-      uploadCache.push({ url: url, fileName: fileName, hash: fileHash, timestamp: timestamp });
+    function readHistory() {
+      const records = new Map();
       try {
-        localStorage.setItem('uploadCache', JSON.stringify(uploadCache));
-      } catch (e) {
-        console.warn('本地缓存写入失败:', e);
+        const saved = JSON.parse(localStorage.getItem('uploadCache') || '[]');
+        if (Array.isArray(saved)) {
+          for (const item of saved.slice(-200)) {
+            if (typeof item?.hash !== 'string' || typeof item.url !== 'string') continue;
+            try {
+              if (new URL(item.url).origin === location.origin) records.set(item.hash, item);
+            } catch {}
+          }
+        }
+      } catch {
+        console.warn('历史记录不可用');
       }
+      return records;
+    }
+
+    function persistHistory() {
+      while (uploadCache.size > 200) uploadCache.delete(uploadCache.keys().next().value);
+      try {
+        localStorage.setItem('uploadCache', JSON.stringify(Array.from(uploadCache.values())));
+      } catch {
+        console.warn('本地缓存写入失败');
+      }
+      if (isCacheVisible) renderCacheContent();
+    }
+
+    async function uploadKey(file, compress) {
+      const bytes = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
+      return digest + ':' + file.name.split('.').pop().toLowerCase() + ':' + (compress ? 'jpeg-75' : 'original');
+    }
+
+    async function cachedLink(key) {
+      const item = uploadCache.get(key);
+      if (!item) return;
+      const response = await fetch(item.url, { method: 'HEAD', cache: 'no-store' });
+      if (response.ok) return item.url;
+      if (response.status !== 404) throw new Error('暂时无法核对历史记录，请稍后重试');
+      uploadCache.delete(key);
+      persistHistory();
     }
 
     function addThumbnail(file, url) {
@@ -680,14 +729,6 @@ async function handleRootRequest(request, config) {
       }
       const el = document.querySelector('.thumbnail-item[data-index="' + index + '"]');
       if (el) el.remove();
-    }
-
-    function clearAllThumbnails() {
-      thumbnailData.forEach(function (item) {
-        if (item && item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      });
-      thumbnailData = [];
-      document.getElementById('thumbnailContainer').innerHTML = '';
     }
 
     function updateFileLinkDisplay() {
@@ -772,103 +813,70 @@ async function handleRootRequest(request, config) {
       });
     }
 
-    function uploadFile(file, fileHash) {
-      return (async function () {
-        const originalFile = file;
-        try {
-          if (enableCompression && file.type.indexOf('image/') === 0 && file.type !== 'image/gif') {
-            const compressToast = showToast('正在压缩...', 'info', 0);
-            try {
-              file = await compressImage(file);
-            } finally {
-              compressToast.close();
-            }
-          }
-
-          const formData = new FormData();
-          formData.append('file', file, file.name);
-
-          const progress = document.getElementById('uploadProgress');
-          const progressText = document.getElementById('progressText');
-          progress.classList.add('show');
-          progressText.textContent = '上传中... 0%';
-
-          const responseData = await new Promise(function (resolve, reject) {
-            const xhr = new XMLHttpRequest();
-            xhr.upload.addEventListener('progress', function (e) {
-              if (e.lengthComputable) {
-                const p = Math.round((e.loaded / e.total) * 100);
-                progressText.textContent = '上传中... ' + p + '%';
-              }
-            });
-            xhr.onload = function () {
-              if (xhr.status >= 200 && xhr.status < 300) {
-                try { resolve(JSON.parse(xhr.responseText)); }
-                catch (err) { reject(new Error('响应解析失败')); }
-              } else {
-                try {
-                  const e = JSON.parse(xhr.responseText);
-                  reject(new Error(e.error || '上传失败'));
-                } catch (err) {
-                  reject(new Error('上传失败: HTTP ' + xhr.status));
-                }
-              }
-            };
-            xhr.onerror = function () { reject(new Error('网络错误，请检查网络连接')); };
-            xhr.ontimeout = function () { reject(new Error('上传超时，请重试')); };
-            xhr.open('POST', '/upload');
-            xhr.timeout = 120000;
-            xhr.send(formData);
-          });
-
-          progress.classList.remove('show');
-
-          if (responseData.error) {
-            showToast(responseData.error, 'error');
-          } else {
-            originalImageURLs.push(responseData.data);
-            addThumbnail(originalFile, responseData.data);
-            updateFileLinkDisplay();
-            showToast('上传成功! 点击下方按钮复制链接', 'success', 3000);
-            saveToLocalCache(responseData.data, file.name, fileHash);
-          }
-        } catch (error) {
-          console.error('处理文件时出现错误:', error);
-          document.getElementById('uploadProgress').classList.remove('show');
-          let msg = '文件处理失败';
-          if (error.message.indexOf('网络') !== -1) msg = '网络错误，请检查网络连接';
-          else if (error.message.indexOf('超时') !== -1) msg = '上传超时，请重试';
-          else if (error.message) msg = error.message;
-          showToast(msg, 'error');
-        }
-      })();
+    function sendFile(file) {
+      const form = new FormData();
+      form.append('file', file, file.name);
+      return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.onload = () => {
+          let result;
+          try { result = JSON.parse(xhr.responseText); } catch {}
+          if (xhr.status >= 200 && xhr.status < 300 && result?.data) resolve(result.data);
+          else reject(new Error(result?.error || '上传失败 HTTP ' + xhr.status));
+        };
+        xhr.onerror = () => reject(new Error('网络错误，请检查网络连接'));
+        xhr.ontimeout = () => reject(new Error('上传超时，请重试'));
+        xhr.open('POST', '/upload');
+        xhr.timeout = 120000;
+        xhr.send(form);
+      });
     }
 
-    async function handleFiles(files) {
-      if (!files || files.length === 0) return;
-      const queue = Array.from(files);
-      const CONCURRENCY = 4;
-
-      async function worker() {
-        while (queue.length) {
-          const file = queue.shift();
-          const fileHash = await calculateFileHash(file);
-          const cachedData = getCachedData(fileHash);
-          if (cachedData) {
-            if (originalImageURLs.indexOf(cachedData.url) === -1) {
-              originalImageURLs.push(cachedData.url);
-              updateFileLinkDisplay();
-              showToast('已从缓存中读取: ' + cachedData.fileName, 'info');
-            }
-          } else {
-            await uploadFile(file, fileHash);
-          }
+    async function uploadFile({ file, compress }) {
+      if (!file.size || file.size > maxSize) throw new Error('文件为空或超过 ' + maxSize / 1048576 + ' MB');
+      const key = await uploadKey(file, compress);
+      if (pending.has(key)) return;
+      pending.add(key);
+      try {
+        let url = await cachedLink(key);
+        if (!url) {
+          const payload = compress ? await compressImage(file) : file;
+          url = await sendFile(payload);
+          const timestamp = new Date().toLocaleString('zh-CN', { hour12: false });
+          uploadCache.set(key, { hash: key, url, fileName: file.name, timestamp });
+          persistHistory();
+          showToast('上传成功', 'success');
+        } else {
+          showToast('已复用历史链接', 'info');
         }
+        if (!originalImageURLs.includes(url)) {
+          originalImageURLs.push(url);
+          addThumbnail(file, url);
+        }
+        updateFileLinkDisplay();
+      } finally {
+        pending.delete(key);
       }
+    }
 
-      await Promise.all(
-        Array.from({ length: Math.min(CONCURRENCY, files.length) }, worker)
-      );
+    function drainQueue() {
+      while (active < 4 && queue.length) {
+        active++;
+        uploadFile(queue.shift()).catch(err => showToast(err.message, 'error')).finally(() => {
+          active--;
+          drainQueue();
+        });
+      }
+      document.getElementById('uploadProgress').classList.toggle('show', active > 0);
+      document.getElementById('progressText').textContent = '处理中 ' + active + ' 个，等待 ' + queue.length + ' 个';
+    }
+
+    function handleFiles(files) {
+      for (const file of files) {
+        const compress = enableCompression && file.type.startsWith('image/') && file.type !== 'image/gif';
+        queue.push({ file, compress });
+      }
+      drainQueue();
     }
 
     const fileInput = document.getElementById('fileInput');
@@ -936,9 +944,9 @@ async function handleRootRequest(request, config) {
       const cacheContent = document.getElementById('cacheContent');
       if (isCacheVisible) {
         cacheContent.hidden = true;
-        document.getElementById('fileLink').value = '';
-        hideButtonsAndTextarea();
         isCacheVisible = false;
+        if (originalImageURLs.length) updateFileLinkDisplay();
+        else hideButtonsAndTextarea();
       } else {
         renderCacheContent();
         cacheContent.hidden = false;
@@ -949,20 +957,19 @@ async function handleRootRequest(request, config) {
     function renderCacheContent() {
       const cacheContent = document.getElementById('cacheContent');
       cacheContent.innerHTML = '';
-      if (uploadCache.length === 0) {
+      if (uploadCache.size === 0) {
         const empty = document.createElement('div');
         empty.className = 'cache-empty';
         empty.textContent = '还没有记录哦！';
         cacheContent.appendChild(empty);
         return;
       }
-      const reversed = uploadCache.slice().reverse();
+      const reversed = Array.from(uploadCache.values()).reverse();
       reversed.forEach(function (item) {
         const div = document.createElement('div');
         div.className = 'cache-item';
         div.textContent = item.timestamp + ' - ' + item.fileName;
         div.addEventListener('click', function () {
-          originalImageURLs = [item.url];
           document.getElementById('fileLink').value = item.url;
           document.getElementById('formatButtons').hidden = false;
           document.getElementById('linkGroup').hidden = false;
@@ -980,8 +987,7 @@ async function handleRootRequest(request, config) {
 </html>
   `, 'text/html;charset=UTF-8', CACHE_CONFIG.HTML);
 
-  await cache.put(cacheKey, response.clone());
-  return response;
+  return cacheResponse(ctx, cacheKey, response);
 }
 
 async function handleAdminRequest(request, config) {
@@ -989,16 +995,17 @@ async function handleAdminRequest(request, config) {
     return unauthorizedResponse();
   }
   const url = new URL(request.url);
-  const page = parseInt(url.searchParams.get('page') || '1', 10);
+  const requestedPage = Number(url.searchParams.get('page'));
+  const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 ? requestedPage : 1;
   return await generateAdminPage(config.database, page);
 }
 
 async function generateAdminPage(DATABASE, page = 1) {
   const pageSize = 50;
-  const offset = (page - 1) * pageSize;
   const totalCount = await DATABASE.prepare('SELECT COUNT(*) as count FROM media').first();
   const totalPages = Math.ceil(totalCount.count / pageSize);
-  const mediaData = await fetchMediaData(DATABASE, pageSize, offset);
+  page = Math.min(page, totalPages || 1);
+  const mediaData = await fetchMediaData(DATABASE, pageSize, (page - 1) * pageSize);
 
   const mediaHtml = mediaData.map(({ url }) => {
     const fileExtension = getFileExtension(url);
@@ -1093,88 +1100,50 @@ async function generateAdminPage(DATABASE, page = 1) {
       }
     </style>
     <script>
-    let selectedCount = 0;
     const selectedKeys = new Set();
-    let isAllSelected = false;
+    let deleting = false;
+
+    function setSelection(container, selected) {
+      const key = container.dataset.key;
+      container.classList.toggle('selected', selected);
+      container.querySelector('.upload-time').style.display = selected ? 'block' : 'none';
+      if (selected) selectedKeys.add(key);
+      else selectedKeys.delete(key);
+    }
 
     function toggleImageSelection(container) {
-      const key = container.getAttribute('data-key');
-      container.classList.toggle('selected');
-      const uploadTime = container.querySelector('.upload-time');
-      if (container.classList.contains('selected')) {
-        selectedKeys.add(key);
-        selectedCount++;
-        uploadTime.style.display = 'block';
-      } else {
-        selectedKeys.delete(key);
-        selectedCount--;
-        uploadTime.style.display = 'none';
-      }
+      if (deleting) return;
+      setSelection(container, !selectedKeys.has(container.dataset.key));
       updateDeleteButton();
     }
 
     function updateDeleteButton() {
-      document.getElementById('selected-count').textContent = selectedCount;
-      const headerRight = document.querySelector('.header-right');
-      headerRight.classList.toggle('hidden', selectedCount === 0);
+      document.getElementById('selected-count').textContent = selectedKeys.size;
+      document.querySelector('.dropdown').hidden = !selectedKeys.size;
+      document.getElementById('delete-button').disabled = deleting || !selectedKeys.size;
+      document.getElementById('select-all-button').textContent =
+        selectedKeys.size && selectedKeys.size === document.querySelectorAll('.media-container').length ? '取消全选' : '全选';
     }
 
     async function deleteSelectedImages() {
-      if (selectedKeys.size === 0) return;
-      if (!confirm('你确定要删除选中的媒体文件吗？此操作无法撤回。')) return;
-
+      if (deleting || !selectedKeys.size || !confirm('确定从图库删除选中的媒体链接吗？')) return;
       const keysToDelete = Array.from(selectedKeys);
+      deleting = true;
+      updateDeleteButton();
       try {
         const response = await fetch('/delete-images', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(keysToDelete)
         });
-
-        if (!response.ok) {
-          let msg = '删除失败';
-          try { const j = await response.json(); msg = j.error || j.message || msg; } catch {}
-          alert(msg);
-          return;
-        }
-
-        const containers = document.querySelectorAll('.media-container');
-        const containersToRemove = [];
-        containers.forEach(container => {
-          const key = container.getAttribute('data-key');
-          if (selectedKeys.has(key)) {
-            containersToRemove.push(container);
-            container.style.transition = 'opacity 0.3s ease, transform 0.3s ease';
-            container.style.opacity = '0';
-            container.style.transform = 'scale(0.8)';
-          }
-        });
-
-        setTimeout(() => {
-          containersToRemove.forEach(c => c.remove());
-
-          const totalCountElement = document.querySelector('.header-left span:first-child');
-          const currentTotal = parseInt(totalCountElement.textContent.match(/\\d+/)[0]);
-          const newTotal = Math.max(0, currentTotal - keysToDelete.length);
-          totalCountElement.textContent = '媒体文件 ' + newTotal + ' 个';
-
-          const pageInfo = document.querySelector('.page-info');
-          if (pageInfo) {
-            pageInfo.textContent = pageInfo.textContent.replace(/共 \\d+ 个/, '共 ' + newTotal + ' 个');
-          }
-
-          selectedKeys.clear();
-          selectedCount = 0;
-          isAllSelected = false;
-          updateDeleteButton();
-
-          if (containersToRemove.length === document.querySelectorAll('.media-container').length) {
-            window.location.reload();
-          } else {
-            alert('选中的媒体已删除');
-          }
-        }, 300);
+        const result = await response.json();
+        if (!response.ok && response.status !== 404) throw new Error(result.error || '删除失败');
+        if (result.warning || result.message) alert(result.warning || result.message);
+        // 由服务端按实际总数修正页码并补齐当前页。
+        window.location.reload();
       } catch (err) {
+        deleting = false;
+        updateDeleteButton();
         alert('删除失败: ' + err.message);
       }
     }
@@ -1207,34 +1176,11 @@ async function generateAdminPage(DATABASE, page = 1) {
     }
 
     function selectAllImages() {
-      const mediaContainers = Array.from(document.querySelectorAll('.media-container'));
-      const batchSize = 20;
-      let index = 0;
-
-      function processBatch() {
-        const end = Math.min(index + batchSize, mediaContainers.length);
-        for (let i = index; i < end; i++) {
-          const container = mediaContainers[i];
-          if (isAllSelected) {
-            container.classList.remove('selected');
-            selectedKeys.delete(container.getAttribute('data-key'));
-            container.querySelector('.upload-time').style.display = 'none';
-          } else if (!container.classList.contains('selected')) {
-            container.classList.add('selected');
-            selectedKeys.add(container.getAttribute('data-key'));
-            container.querySelector('.upload-time').style.display = 'block';
-          }
-        }
-        index = end;
-        if (index < mediaContainers.length) {
-          requestAnimationFrame(processBatch);
-        } else {
-          selectedCount = isAllSelected ? 0 : selectedKeys.size;
-          isAllSelected = !isAllSelected;
-          updateDeleteButton();
-        }
-      }
-      requestAnimationFrame(processBatch);
+      if (deleting) return;
+      const containers = document.querySelectorAll('.media-container');
+      const select = selectedKeys.size !== containers.length;
+      containers.forEach(container => setSelection(container, select));
+      updateDeleteButton();
     }
 
     document.addEventListener('DOMContentLoaded', () => {
@@ -1280,8 +1226,8 @@ async function generateAdminPage(DATABASE, page = 1) {
         <span>媒体文件 ${totalCount.count} 个</span>
         <span>已选中: <span id="selected-count">0</span>个</span>
       </div>
-      <div class="header-right hidden">
-        <div class="dropdown">
+      <div class="header-right">
+        <div class="dropdown" hidden>
           <button class="copy-button">复制</button>
           <div class="dropdown-content">
             <button onclick="copyFormattedLinks('url')">URL</button>
@@ -1290,7 +1236,7 @@ async function generateAdminPage(DATABASE, page = 1) {
           </div>
         </div>
         <button id="select-all-button" class="delete-button" onclick="selectAllImages()">全选</button>
-        <button id="delete-button" class="delete-button" onclick="deleteSelectedImages()">删除</button>
+        <button id="delete-button" disabled class="delete-button" onclick="deleteSelectedImages()">删除</button>
       </div>
     </div>
     <div class="gallery">
@@ -1314,14 +1260,13 @@ async function generateAdminPage(DATABASE, page = 1) {
   </body>
   </html>
   `;
-  return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+  return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store' } });
 }
 
-async function fetchMediaData(DATABASE, limit = null, offset = 0) {
-  let query = 'SELECT url FROM media ORDER BY url DESC';
-  if (limit !== null) query += ` LIMIT ${limit} OFFSET ${offset}`;
-  const result = await DATABASE.prepare(query).all();
-  return result.results.map(row => ({ url: row.url }));
+async function fetchMediaData(database, limit, offset) {
+  const result = await database.prepare('SELECT url FROM media ORDER BY url DESC LIMIT ? OFFSET ?')
+    .bind(limit, offset).all();
+  return result.results;
 }
 
 async function handleUploadRequest(request, config) {
@@ -1329,15 +1274,19 @@ async function handleUploadRequest(request, config) {
     return unauthorizedResponse();
   }
 
+  // multipart 边界和文件名也计入请求长度，解析后仍需验证实际文件大小。
+  const tooLarge = () => jsonResponse({ error: `文件大小超过${config.maxSize / MB}MB限制` }, 413);
+  if (Number(request.headers.get('Content-Length')) > config.maxSize + 64 * 1024) return tooLarge();
+  let file;
   try {
-    const formData = await request.formData();
-    const file = formData.get('file');
-    if (!file || typeof file === 'string') throw new Error('缺少文件');
+    file = (await request.formData()).get('file');
+  } catch {
+    return jsonResponse({ error: '无法解析上传表单' }, 400);
+  }
+  if (!file || typeof file === 'string' || !file.size) return jsonResponse({ error: '缺少文件或文件为空' }, 400);
+  if (file.size > config.maxSize) return tooLarge();
 
-    if (file.size > config.maxSize) {
-      return jsonResponse({ error: `文件大小超过${config.maxSize / (1024 * 1024)}MB限制` }, 413);
-    }
-
+  try {
     const originalName = file.name || '';
     const dotIndex = originalName.lastIndexOf('.');
     const ext = dotIndex > 0 ? originalName.slice(dotIndex + 1).toLowerCase() : '';
@@ -1355,30 +1304,12 @@ async function handleUploadRequest(request, config) {
       uploadFormData.append('document', file);
     }
 
-    let telegramResponse;
-    try {
-      telegramResponse = await fetch(
-        `https://api.telegram.org/bot${config.tgBotToken}/sendDocument`,
-        { method: 'POST', body: uploadFormData }
-      );
-    } catch (e) {
-      throw new Error('无法连接 Telegram: ' + e.message);
-    }
-
-    if (!telegramResponse.ok) {
-      let errDesc = '上传到 Telegram 失败';
-      try {
-        const errData = await telegramResponse.json();
-        if (errData && errData.description) errDesc = errData.description;
-      } catch {}
-      throw new Error(errDesc);
-    }
-
-    const responseData = await telegramResponse.json();
-    const fileId = responseData.result?.video?.file_id
-      || responseData.result?.document?.file_id
-      || responseData.result?.sticker?.file_id;
-    if (!fileId) throw new Error('返回的数据中没有文件 ID');
+    // sendDocument 可能已创建消息，超时后不能盲目重发。
+    const response = await telegramRequest(config, 'sendDocument', { method: 'POST', body: uploadFormData });
+    if (response.error) return response.error;
+    const result = response.result;
+    const fileId = result.video?.file_id || result.document?.file_id || result.sticker?.file_id;
+    if (!fileId) return jsonResponse({ error: 'Telegram 未返回文件 ID' }, 502);
 
     const timestamp = Date.now();
     const r2Key = `${timestamp}-${crypto.randomUUID().slice(0, 8)}`;
@@ -1390,62 +1321,72 @@ async function handleUploadRequest(request, config) {
 
     return jsonResponse({ data: imageURL });
   } catch (error) {
-    console.error('上传失败:', error);
-    return jsonResponse({ error: error.message }, 500);
+    console.error('上传记录写入失败', error.name);
+    return jsonResponse({ error: '保存上传记录失败' }, 500);
   }
 }
 
-async function handleImageRequest(request, config) {
-  const url = new URL(request.url);
-  const pathname = url.pathname;
-  const ext = getFileExtension(pathname);
-
-  const cache = caches.default;
-  const cacheKey = new Request(`${url.origin}${pathname}`);
-
-  const cached = await cache.match(cacheKey);
-  if (cached) return cached;
-
-  const requestedUrl = `${url.origin}${pathname}`;
-  const result = await config.database.prepare(
-    'SELECT fileId FROM media WHERE url = ?'
-  ).bind(requestedUrl).first();
-
-  if (!result) {
-    return new Response('资源不存在', { status: 404 });
-  }
-
-  const fileId = result.fileId;
-  let filePath = null;
-
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await sleep(200 * attempt);
-
+async function telegramRequest(config, method, options = {}) {
+  const attempts = method.startsWith('getFile?') ? 3 : 1;
+  for (let i = 0; i < attempts; i++) {
     try {
-      const getFilePath = await fetch(
-        `https://api.telegram.org/bot${config.tgBotToken}/getFile?file_id=${encodeURIComponent(fileId)}`
-      );
-      if (!getFilePath.ok) continue;
-
-      const fileData = await getFilePath.json();
-      if (fileData.ok && fileData.result && fileData.result.file_path) {
-        filePath = fileData.result.file_path;
-        break;
+      const response = await fetch(`https://api.telegram.org/bot${config.tgBotToken}/${method}`, {
+        ...options,
+        signal: AbortSignal.timeout(attempts > 1 ? 8000 : 100000)
+      });
+      const data = await response.json().catch(() => null);
+      if (response.ok && data?.ok && data.result) return { result: data.result };
+      const status = data?.error_code || response.status;
+      if (status === 429) {
+        const seconds = Number(data?.parameters?.retry_after) || 1;
+        if (i + 1 < attempts && seconds <= 3 && seconds > 0) {
+          await sleep(seconds * 1000);
+          continue;
+        }
+        const error = jsonResponse({ error: '请求频繁，请稍后重试' }, 429);
+        error.headers.set('Retry-After', String(Math.max(1, Math.ceil(seconds))));
+        return { error };
       }
-    } catch (e) {
-      console.warn('getFile 请求失败:', e.message);
+      if (status >= 400 && status < 500) break;
+    } catch {
+      // 只重试读取，避免记录带有令牌的上游 URL。
     }
+    if (i + 1 < attempts) await sleep(250 * 2 ** i);
+  }
+  return { error: jsonResponse({ error: 'Telegram 服务请求失败' }, 502) };
+}
+
+async function handleImageRequest(request, config, ctx) {
+  const url = new URL(request.url);
+  const ext = getFileExtension(url.pathname);
+  const requestedUrl = url.origin + url.pathname;
+  const cacheKey = new Request(requestedUrl);
+
+  // 历史记录复用前通过 HEAD 直接核对映射，避免已删除的链接被本地缓存恢复。
+  if (request.method === 'GET') {
+    const cached = await readCache(cacheKey);
+    if (cached) return cached;
+  }
+  const result = await config.database.prepare('SELECT fileId FROM media WHERE url = ?')
+    .bind(requestedUrl).first();
+  if (!result) return new Response(null, { status: 404 });
+  if (request.method === 'HEAD') {
+    return new Response(null, { headers: { 'Content-Type': getContentType(ext), 'Cache-Control': 'no-store' } });
   }
 
-  if (!filePath) {
-    return new Response('未找到 FilePath', { status: 404 });
+  const info = await telegramRequest(config, 'getFile?file_id=' + encodeURIComponent(result.fileId));
+  if (info.error) return info.error;
+  const filePath = info.result.file_path;
+  if (!filePath) return new Response('获取文件路径失败', { status: 502 });
+  let response;
+  try {
+    response = await fetch(`https://api.telegram.org/file/bot${config.tgBotToken}/${filePath}`, {
+      signal: AbortSignal.timeout(100000)
+    });
+  } catch {
+    return new Response('文件服务暂时不可用', { status: 502 });
   }
-
-  const getFileResponse = `https://api.telegram.org/file/bot${config.tgBotToken}/${filePath}`;
-  const response = await fetch(getFileResponse);
-  if (!response.ok) {
-    return new Response('获取文件内容失败', { status: 502 });
-  }
+  if (!response.ok) return new Response('获取文件内容失败', { status: 502 });
 
   const contentType = getContentType(ext);
   const headers = new Headers(response.headers);
@@ -1465,14 +1406,12 @@ async function handleImageRequest(request, config) {
     status: 200,
     headers
   });
-  await cache.put(cacheKey, responseToCache.clone());
-  return responseToCache;
+  return cacheResponse(ctx, cacheKey, responseToCache);
 }
 
-async function handleBingImagesRequest() {
-  const cache = caches.default;
+async function handleBingImagesRequest(ctx) {
   const cacheKey = new Request('https://cn.bing.com/HPImageArchive.aspx?format=js&idx=0&n=5');
-  const cachedResponse = await cache.match(cacheKey);
+  const cachedResponse = await readCache(cacheKey);
   if (cachedResponse) return cachedResponse;
 
   const res = await fetch(cacheKey);
@@ -1490,8 +1429,7 @@ async function handleBingImagesRequest() {
     'application/json',
     CACHE_CONFIG.API
   );
-  await cache.put(cacheKey, response.clone());
-  return response;
+  return cacheResponse(ctx, cacheKey, response);
 }
 
 async function handleDeleteImagesRequest(request, config) {
@@ -1502,38 +1440,26 @@ async function handleDeleteImagesRequest(request, config) {
     return new Response('Method Not Allowed', { status: 405 });
   }
 
+  const keys = await request.json().catch(() => null);
+  if (!Array.isArray(keys) || !keys.length || keys.length > 50) {
+    return jsonResponse({ error: '每次需选择 1 至 50 项' }, 400);
+  }
+  const keysToDelete = [...new Set(keys)];
+  if (!keysToDelete.every(url => typeof url === 'string' && url.startsWith(`https://${config.domain}/`))) {
+    return jsonResponse({ error: '包含无效的文件地址' }, 400);
+  }
   try {
-    const keysToDelete = await request.json();
-    if (!Array.isArray(keysToDelete) || keysToDelete.length === 0) {
-      return jsonResponse({ message: '没有要删除的项' }, 400);
-    }
-
-    const expectedPrefix = `https://${config.domain}/`;
-    const invalid = keysToDelete.find(u => typeof u !== 'string' || !u.startsWith(expectedPrefix));
-    if (invalid) {
-      return jsonResponse({ error: '非法的 URL: ' + invalid }, 400);
-    }
-
     const placeholders = keysToDelete.map(() => '?').join(',');
-    const cache = caches.default;
-
-    const [dbResult] = await Promise.all([
-      config.database
-        .prepare(`DELETE FROM media WHERE url IN (${placeholders})`)
-        .bind(...keysToDelete)
-        .run(),
-      Promise.all(keysToDelete.map(async (url) => {
-        await cache.delete(new Request(url));
-      }))
-    ]);
-
-    if (dbResult.changes === 0) {
-      return jsonResponse({ message: '未找到要删除的项' }, 404);
-    }
-
-    return jsonResponse({ message: '删除成功' });
+    const result = await config.database.prepare(`DELETE FROM media WHERE url IN (${placeholders})`)
+      .bind(...keysToDelete).run();
+    const deleted = result.meta.changes;
+    const purged = await Promise.allSettled(keysToDelete.map(url => caches.default.delete(new Request(url))));
+    const warning = purged.some(item => item.status === 'rejected') ? '数据库已处理，部分缓存清理失败' : undefined;
+    return jsonResponse({
+      deleted, warning, message: deleted ? `已删除 ${deleted} 项` : '未找到要删除的项'
+    }, deleted ? 200 : 404);
   } catch (error) {
     console.error('删除失败:', error);
-    return jsonResponse({ error: '删除失败', details: error.message }, 500);
+    return jsonResponse({ error: '删除失败' }, 500);
   }
 }
