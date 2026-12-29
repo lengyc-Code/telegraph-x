@@ -549,6 +549,14 @@ async function handleBingImagesRequest(origin, ctx) {
 
 // 两个页面共用的浏览器脚本。保留单文件部署，无需打包工具。
 const LINK_HELPERS = String.raw`
+    function deletionChannel() {
+      try {
+        return new BroadcastChannel('telegraph-deleted');
+      } catch {
+        return null;
+      }
+    }
+
     function formatLinks(urls, format) {
       return urls.map(url => {
         if (format === 'markdown') return '![image](' + url + ')';
@@ -584,7 +592,7 @@ async function handleRootRequest(request, config, ctx) {
   }
 
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/?limit=${config.maxSize}`);
+  const cacheKey = new Request(`${urlObj.origin}/?limit=${config.maxSize}&host=${encodeURIComponent(config.domain)}`);
   const cached = !config.enableAuth && await readCache(cacheKey);
   if (cached) return cached;
 
@@ -936,14 +944,17 @@ async function handleRootRequest(request, config, ctx) {
     'use strict';
 
     let historyLink;
+    let historyRequest;
     const tasks = new Set();
     let currentFormat = 'url';
     let compressionTail = Promise.resolve();
     let isCacheVisible = false;
     let enableCompression = true;
     const maxSize = ${config.maxSize};
-    const uploadCache = readHistory();
-    const pending = new Set();
+    const mediaOrigin = ${JSON.stringify('https://' + config.domain)};
+    const extensions = ${JSON.stringify([...MEDIA_TYPES.keys()])};
+    let uploadCache = readHistory();
+    const pending = new Map();
     const queue = [];
     let active = 0;
 
@@ -1037,7 +1048,9 @@ async function handleRootRequest(request, config, ctx) {
           for (const item of saved.slice(-200)) {
             if (typeof item?.hash !== 'string' || typeof item.url !== 'string') continue;
             try {
-              if (new URL(item.url).origin === location.origin) records.set(item.hash, item);
+              const url = new URL(item.url);
+              if (url.origin === mediaOrigin && url.pathname.indexOf('/', 1) < 0
+                && extensions.includes(url.pathname.split('.').pop().toLowerCase())) records.set(item.hash, item);
             } catch {}
           }
         }
@@ -1057,6 +1070,39 @@ async function handleRootRequest(request, config, ctx) {
       if (isCacheVisible) renderCacheContent();
     }
 
+    function resetHistorySelection() {
+      historyRequest?.abort();
+      historyRequest = null;
+      historyLink = null;
+      updateFileLinkDisplay();
+    }
+
+    function forgetLinks(urls) {
+      const invalid = new Set(urls);
+      const previousSize = uploadCache.size;
+      for (const [key, item] of uploadCache) {
+        if (invalid.has(item.url)) uploadCache.delete(key);
+      }
+      for (const task of tasks) {
+        if (invalid.has(task.url)) removeTask(task);
+      }
+      if (invalid.has(historyLink)) resetHistorySelection();
+      if (uploadCache.size !== previousSize) persistHistory();
+    }
+
+    deletionChannel()?.addEventListener('message', event => {
+      if (Array.isArray(event.data)) forgetLinks(event.data);
+    });
+
+    window.addEventListener('storage', event => {
+      if (event.key !== 'uploadCache' && event.key !== null) return;
+      uploadCache = readHistory();
+      if (historyLink && !Array.from(uploadCache.values()).some(item => item.url === historyLink)) {
+        resetHistorySelection();
+      }
+      if (isCacheVisible) renderCacheContent();
+    });
+
     async function uploadKey(file, compress) {
       const bytes = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
       const digest = Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, '0')).join('');
@@ -1066,11 +1112,11 @@ async function handleRootRequest(request, config, ctx) {
     async function cachedLink(key, signal) {
       const item = uploadCache.get(key);
       if (!item) return;
-      const response = await fetch(item.url, { method: 'HEAD', cache: 'no-store', signal });
-      if (response.ok) return item.url;
+      // 通过当前 Worker 核对路径，以便在上传页与文件域名不同时也能复用。
+      const response = await fetch(new URL(item.url).pathname, { method: 'HEAD', cache: 'no-store', signal });
+      if (response.ok) return uploadCache.get(key)?.url === item.url ? item.url : undefined;
       if (response.status !== 404) throw new Error('暂时无法核对历史记录，请稍后重试');
-      uploadCache.delete(key);
-      persistHistory();
+      forgetLinks([item.url]);
     }
 
     function selectedLinks() {
@@ -1103,14 +1149,25 @@ async function handleRootRequest(request, config, ctx) {
     }
 
     ${LINK_HELPERS}
+    function canCompressPng(header) {
+      if (header.byteLength < 33 || ![0, 2].includes(header[25])) return false;
+      const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
+      // 按 PNG 块长度跳过元数据。注释里的 IDAT 字样不代表像素数据开始。
+      for (let offset = 8; offset + 8 <= header.byteLength;) {
+        const type = String.fromCharCode(...header.subarray(offset + 4, offset + 8));
+        if (type === 'acTL' || type === 'tRNS') return false;
+        if (type === 'IDAT') return true;
+        offset += 12 + view.getUint32(offset);
+      }
+      return false;
+    }
+
     async function compressImage(file) {
       if (!window.createImageBitmap) return file;
       // 保留 PNG 中的透明度、调色板和动画。无法确认时保留原文件。
       if (file.type === 'image/png') {
         const header = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
-        if (![0, 2].includes(header[25])) return file;
-        const chunks = new TextDecoder('latin1').decode(header).split('IDAT');
-        if (chunks.length < 2 || /acTL|tRNS/.test(chunks[0])) return file;
+        if (!canCompressPng(header)) return file;
       }
       const bitmap = await createImageBitmap(file);
       const canvas = document.createElement('canvas');
@@ -1129,7 +1186,7 @@ async function handleRootRequest(request, config, ctx) {
       }
     }
 
-    function sendFile(file, task, signal) {
+    function sendFile(file, report, signal) {
       const form = new FormData();
       form.append('file', file, file.name);
       return new Promise((resolve, reject) => {
@@ -1140,8 +1197,7 @@ async function handleRootRequest(request, config, ctx) {
         xhr.upload.onprogress = event => {
           if (!event.lengthComputable) return;
           const percent = Math.floor(100 * event.loaded / event.total);
-          task.progress.value = percent;
-          task.state.textContent = percent === 100 ? '服务器处理中' : '上传中 ' + percent + '%';
+          report(percent === 100 ? '服务器处理中' : '上传中 ' + percent + '%', percent);
         };
         xhr.onload = () => {
           let result;
@@ -1174,10 +1230,71 @@ async function handleRootRequest(request, config, ctx) {
       task.controller = null;
     }
 
+    async function transfer({ file, compress, force }, key, job) {
+      const signal = job.controller.signal;
+      function report(message, percent = 0) {
+        for (const row of job.rows) {
+          row.state.textContent = message;
+          row.progress.value = percent;
+        }
+      }
+      const cached = !force && await cachedLink(key, signal);
+      signal.throwIfAborted();
+      if (cached) return { url: cached, payload: file, reused: true };
+      let payload = file;
+      if (compress) {
+        report('等待压缩');
+        const work = compressionTail.then(() => {
+          signal.throwIfAborted();
+          report('正在压缩');
+          return compressImage(file);
+        });
+        compressionTail = work.then(() => {}, () => {});
+        payload = await work;
+      }
+      signal.throwIfAborted();
+      report('准备上传');
+      const url = await sendFile(payload, report, signal);
+      const timestamp = new Date().toLocaleString('zh-CN', { hour12: false });
+      uploadCache.delete(key);
+      uploadCache.set(key, { hash: key, url, fileName: file.name, timestamp });
+      persistHistory();
+      return { url, payload };
+    }
+
+    // 同一上传可以对应多个任务行。只有最后一行取消时才中止实际请求。
+    async function sharedUpload(task, key) {
+      const id = task.force ? key + ':force' : key;
+      let job = pending.get(id);
+      if (!job) {
+        job = { controller: new AbortController(), rows: new Set([task]) };
+        pending.set(id, job);
+        job.result = transfer(task, key, job);
+      } else {
+        job.rows.add(task);
+        task.state.textContent = '等待相同文件';
+      }
+      const signal = task.controller.signal;
+      let onAbort;
+      const cancelled = new Promise((_, reject) => {
+        onAbort = () => reject(signal.reason);
+        signal.addEventListener('abort', onAbort, { once: true });
+      });
+      try {
+        return await Promise.race([job.result, cancelled]);
+      } finally {
+        signal.removeEventListener('abort', onAbort);
+        job.rows.delete(task);
+        if (!job.rows.size) {
+          pending.delete(id);
+          if (signal.aborted) job.controller.abort();
+        }
+      }
+    }
+
     async function uploadFile(task) {
       const { file, compress, controller } = task;
       const signal = controller.signal;
-      const extensions = ${JSON.stringify([...MEDIA_TYPES.keys()])};
       if (!file.name.includes('.') || !extensions.includes(file.name.split('.').pop().toLowerCase())) {
         throw new Error('不支持的文件格式');
       }
@@ -1185,49 +1302,18 @@ async function handleRootRequest(request, config, ctx) {
       task.state.textContent = '正在检查文件';
       const key = await uploadKey(file, compress);
       signal.throwIfAborted();
-      if (pending.has(key)) {
-        finishTask(task, '相同文件正在上传', true);
-        return;
+      const { url, payload, reused } = await sharedUpload(task, key);
+      task.url = url;
+      task.file = null;
+      if (payload.type.startsWith('image/') && payload.type !== 'image/svg+xml') {
+        const img = document.createElement('img');
+        img.alt = '';
+        img.loading = 'lazy';
+        img.src = task.previewURL = URL.createObjectURL(payload);
+        task.preview.replaceChildren(img);
       }
-      pending.add(key);
-      try {
-        let url = !task.force && await cachedLink(key, signal);
-        signal.throwIfAborted();
-        const reused = Boolean(url);
-        let payload = file;
-        if (!url) {
-          if (compress) {
-            task.state.textContent = '等待压缩';
-            const work = compressionTail.then(() => {
-              signal.throwIfAborted();
-              task.state.textContent = '正在压缩';
-              return compressImage(file);
-            });
-            compressionTail = work.then(() => {}, () => {});
-            payload = await work;
-          }
-          signal.throwIfAborted();
-          task.state.textContent = '准备上传';
-          url = await sendFile(payload, task, signal);
-          const timestamp = new Date().toLocaleString('zh-CN', { hour12: false });
-          uploadCache.delete(key);
-          uploadCache.set(key, { hash: key, url, fileName: file.name, timestamp });
-          persistHistory();
-        }
-        task.url = url;
-        task.file = null;
-        if (payload.type.startsWith('image/') && payload.type !== 'image/svg+xml') {
-          const img = document.createElement('img');
-          img.alt = '';
-          img.loading = 'lazy';
-          img.src = task.previewURL = URL.createObjectURL(payload);
-          task.preview.replaceChildren(img);
-        }
-        finishTask(task, reused ? '已复用历史链接' : '上传成功', false);
-        updateFileLinkDisplay();
-      } finally {
-        pending.delete(key);
-      }
+      finishTask(task, reused ? '已复用历史链接' : '上传成功', false);
+      updateFileLinkDisplay();
     }
 
     function drainQueue() {
@@ -1246,6 +1332,7 @@ async function handleRootRequest(request, config, ctx) {
     }
 
     function enqueue(task) {
+      if (historyLink || historyRequest) resetHistorySelection();
       task.controller = new AbortController();
       task.state.textContent = '排队中';
       task.row.classList.remove('failed');
@@ -1356,9 +1443,8 @@ async function handleRootRequest(request, config, ctx) {
     document.getElementById('viewCacheBtn').addEventListener('click', function () {
       isCacheVisible = !isCacheVisible;
       document.getElementById('cacheContent').hidden = !isCacheVisible;
-      historyLink = null;
+      resetHistorySelection();
       if (isCacheVisible) renderCacheContent();
-      else updateFileLinkDisplay();
     });
 
     function renderCacheContent() {
@@ -1376,9 +1462,8 @@ async function handleRootRequest(request, config, ctx) {
       clear.onclick = () => {
         if (!confirm('清空本机历史记录？已上传的文件将保留。')) return;
         uploadCache.clear();
-        historyLink = null;
+        resetHistorySelection();
         persistHistory();
-        updateFileLinkDisplay();
       };
       actions.appendChild(clear);
       content.appendChild(actions);
@@ -1386,9 +1471,20 @@ async function handleRootRequest(request, config, ctx) {
         const button = document.createElement('button');
         button.className = 'cache-item';
         button.textContent = item.timestamp + ' - ' + item.fileName;
-        button.onclick = () => {
-          historyLink = item.url;
-          displayLinks([historyLink]);
+        button.onclick = async () => {
+          resetHistorySelection();
+          const request = historyRequest = new AbortController();
+          try {
+            const url = await cachedLink(item.hash, request.signal);
+            if (request.signal.aborted) return;
+            if (!url) return showToast('链接已失效', 'warning');
+            historyLink = url;
+            updateFileLinkDisplay();
+          } catch (err) {
+            if (!request.signal.aborted) showToast('暂时无法核对链接', 'error');
+          } finally {
+            if (historyRequest === request) historyRequest = null;
+          }
         };
         content.appendChild(button);
       }
@@ -1557,6 +1653,17 @@ async function generateAdminPage(config, page) {
         });
         const result = await response.json();
         if (!response.ok && response.status !== 404) throw new Error(result.error || '删除失败');
+        if (typeof result.deleted === 'number') {
+          // 删除提交后立即同步同源的上传页。本地存储不可用时仍应正常刷新图库。
+          try {
+            const saved = JSON.parse(localStorage.getItem('uploadCache') || '[]');
+            const remaining = saved.filter(item => !selectedKeys.has(item?.url));
+            if (remaining.length !== saved.length) localStorage.setItem('uploadCache', JSON.stringify(remaining));
+          } catch {}
+          const channel = deletionChannel();
+          channel?.postMessage(keysToDelete);
+          channel?.close();
+        }
         if (result.warning || result.message) alert([result.message, result.warning].filter(Boolean).join('\\n'));
         // 由服务端按实际总数修正页码并补齐当前页。
         window.location.reload();
