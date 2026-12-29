@@ -28,6 +28,10 @@ function extractConfig(env) {
   return {
     domain: env.DOMAIN,
     database: env.DATABASE,
+    uploadUsername: env.UPLOAD_USERNAME,
+    uploadPassword: env.UPLOAD_PASSWORD,
+    zoneId: env.CF_ZONE_ID,
+    purgeToken: env.CF_PURGE_TOKEN,
     username: env.USERNAME,
     password: env.PASSWORD,
     adminPath: env.ADMIN_PATH || 'admin',
@@ -98,6 +102,11 @@ function authenticate(request, username, password) {
   }
 }
 
+function canUpload(request, config) {
+  return !config.enableAuth || authenticate(request, config.username, config.password)
+    || authenticate(request, config.uploadUsername, config.uploadPassword);
+}
+
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
@@ -155,14 +164,13 @@ export default {
 };
 
 async function handleRootRequest(request, config, ctx) {
-  if (config.enableAuth && !authenticate(request, config.username, config.password)) {
+  if (!canUpload(request, config)) {
     return unauthorizedResponse();
   }
 
   const urlObj = new URL(request.url);
-  const cacheKey = new Request(`${urlObj.origin}/`);
-
-  const cached = await readCache(cacheKey);
+  const cacheKey = new Request(`${urlObj.origin}/?limit=${config.maxSize}`);
+  const cached = !config.enableAuth && await readCache(cacheKey);
   if (cached) return cached;
 
   const response = createCachedResponse(`
@@ -335,53 +343,29 @@ async function handleRootRequest(request, config, ctx) {
   .upload-progress.show { display: block; }
   .progress-text { font-size: 14px; font-weight: 500; color: #667eea; letter-spacing: 0.5px; }
 
-  .thumbnail-container {
-    display: flex;
-    flex-wrap: wrap;
+  .task-list { display: grid; gap: 10px; margin-top: 12px; text-align: left; }
+  .task {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) auto;
     gap: 10px;
-    margin-top: 15px;
-    justify-content: center;
-  }
-  .thumbnail-item {
-    position: relative;
-    width: 80px; height: 80px;
-    border-radius: 8px;
-    overflow: hidden;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
-    transition: transform 0.2s ease;
-  }
-  .thumbnail-item:hover { transform: scale(1.05); }
-  .thumbnail-item img,
-  .thumbnail-item video { width: 100%; height: 100%; object-fit: cover; display: block; }
-  .thumbnail-item .file-icon {
-    width: 100%; height: 100%;
-    display: flex;
     align-items: center;
-    justify-content: center;
-    background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-    color: #fff;
-    font-size: 12px;
-    font-weight: 600;
+    padding: 10px;
+    border-radius: 12px;
+    background: #f2f4fc;
+    font-size: 13px;
   }
-  .thumbnail-item .remove-btn {
-    position: absolute;
-    top: 2px; right: 2px;
-    width: 20px; height: 20px;
-    border-radius: 50%;
-    background: rgba(0, 0, 0, 0.6);
-    color: #fff;
-    border: none;
-    cursor: pointer;
-    font-size: 14px;
-    line-height: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    opacity: 0;
-    transition: opacity 0.2s ease;
-    padding: 0;
-  }
-  .thumbnail-item:hover .remove-btn { opacity: 1; }
+  .task-preview { display: grid; place-items: center; height: 44px; border-radius: 8px; color: #5969b7; background: #e3e7fb; overflow: hidden; }
+  .task-preview img { width: 44px; height: 44px; object-fit: cover; }
+  .task-name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .task-state { color: #52597a; font-size: 12px; overflow-wrap: anywhere; }
+  .task.failed .task-state { color: #ad2937; }
+  .task progress { display: block; width: 100%; height: 6px; accent-color: #667eea; }
+  .task-actions { display: grid; gap: 3px; }
+  .task-actions button, .history-actions button { color: #41569c; background: none; border: 0; cursor: pointer; padding: 5px; }
+  .history-actions { display: flex; justify-content: space-between; align-items: center; }
+  .cache-item { width: 100%; border: 0; text-align: left; }
+  .upload-options { display: flex; align-items: center; justify-content: center; margin-top: 12px; font-size: 13px; color: #565f79; gap: 6px; }
+  .upload-options input { accent-color: #667eea; }
 
   .cache-content {
     margin-top: 20px;
@@ -503,8 +487,9 @@ async function handleRootRequest(request, config, ctx) {
         <line x1="12" y1="16" x2="12" y2="12"/>
         <line x1="12" y1="8" x2="12.01" y2="8"/>
       </svg>
-      <span>支持多文件上传 · Ctrl+V 粘贴上传</span>
+      <span>单文件上限 ${config.maxSize / MB} MB · 最多同时处理 4 个文件</span>
     </div>
+    <label class="upload-options"><input type="checkbox" id="forceUpload">重新上传，跳过历史记录</label>
 
     <div class="form-group" id="formatButtons" hidden>
       <button type="button" class="btn btn-light" data-format="url">URL</button>
@@ -520,7 +505,7 @@ async function handleRootRequest(request, config, ctx) {
       <div class="progress-text" id="progressText">上传中... 0%</div>
     </div>
 
-    <div class="thumbnail-container" id="thumbnailContainer"></div>
+    <div class="task-list" id="taskList"></div>
     <div class="cache-content" id="cacheContent" hidden></div>
 
     <p class="project-link">
@@ -535,8 +520,9 @@ async function handleRootRequest(request, config, ctx) {
   (function () {
     'use strict';
 
-    let originalImageURLs = [];
-    let thumbnailData = [];
+    const tasks = new Set();
+    let currentFormat = 'url';
+    let compressionTail = Promise.resolve();
     let isCacheVisible = false;
     let enableCompression = true;
     const maxSize = ${config.maxSize};
@@ -661,82 +647,31 @@ async function handleRootRequest(request, config, ctx) {
       return digest + ':' + file.name.split('.').pop().toLowerCase() + ':' + (compress ? 'jpeg-75' : 'original');
     }
 
-    async function cachedLink(key) {
+    async function cachedLink(key, signal) {
       const item = uploadCache.get(key);
       if (!item) return;
-      const response = await fetch(item.url, { method: 'HEAD', cache: 'no-store' });
+      const response = await fetch(item.url, { method: 'HEAD', cache: 'no-store', signal });
       if (response.ok) return item.url;
       if (response.status !== 404) throw new Error('暂时无法核对历史记录，请稍后重试');
       uploadCache.delete(key);
       persistHistory();
     }
 
-    function addThumbnail(file, url) {
-      const container = document.getElementById('thumbnailContainer');
-      const index = thumbnailData.length;
-      const previewUrl = URL.createObjectURL(file);
-      thumbnailData.push({ previewUrl: previewUrl, url: url, file: file });
-
-      const item = document.createElement('div');
-      item.className = 'thumbnail-item';
-      item.dataset.index = String(index);
-
-      let media;
-      if (file.type.indexOf('image/') === 0) {
-        media = document.createElement('img');
-        media.src = previewUrl;
-        media.alt = 'thumbnail';
-      } else if (file.type.indexOf('video/') === 0) {
-        media = document.createElement('video');
-        media.src = previewUrl;
-        media.muted = true;
-      } else {
-        media = document.createElement('div');
-        media.className = 'file-icon';
-        media.textContent = (file.name.split('.').pop() || '').toUpperCase().slice(0, 5);
-      }
-      item.appendChild(media);
-
-      const removeBtn = document.createElement('button');
-      removeBtn.className = 'remove-btn';
-      removeBtn.type = 'button';
-      removeBtn.title = '移除';
-      removeBtn.setAttribute('aria-label', '移除');
-      removeBtn.innerHTML = '&times;';
-      removeBtn.addEventListener('click', function (e) {
-        e.stopPropagation();
-        removeThumbnail(index);
-      });
-      item.appendChild(removeBtn);
-
-      container.appendChild(item);
+    function selectedLinks() {
+      return [...new Set(Array.from(tasks, task => task.url).filter(Boolean))];
     }
 
-    function removeThumbnail(index) {
-      const item = thumbnailData[index];
-      if (item && item.previewUrl) URL.revokeObjectURL(item.previewUrl);
-      thumbnailData[index] = null;
-
-      const urlToRemove = item ? item.url : null;
-      if (urlToRemove) {
-        originalImageURLs = originalImageURLs.filter(function (u) { return u !== urlToRemove; });
-        if (originalImageURLs.length === 0) {
-          hideButtonsAndTextarea();
-          document.getElementById('fileLink').value = '';
-        } else {
-          updateFileLinkDisplay();
-        }
-      }
-      const el = document.querySelector('.thumbnail-item[data-index="' + index + '"]');
-      if (el) el.remove();
-    }
-
-    function updateFileLinkDisplay() {
+    function displayLinks(urls) {
       const ta = document.getElementById('fileLink');
-      ta.value = originalImageURLs.join('\\n\\n');
+      ta.value = formatLinks(urls, currentFormat);
+      if (!urls.length) return hideButtonsAndTextarea();
       document.getElementById('formatButtons').hidden = false;
       document.getElementById('linkGroup').hidden = false;
       adjustTextareaHeight(ta);
+    }
+
+    function updateFileLinkDisplay() {
+      displayLinks(historyLink && isCacheVisible ? [historyLink] : selectedLinks());
     }
 
     function hideButtonsAndTextarea() {
@@ -789,41 +724,52 @@ async function handleRootRequest(request, config, ctx) {
       }
     }
 
-    function compressImage(file, quality) {
-      quality = quality === undefined ? 0.75 : quality;
-      return new Promise(function (resolve, reject) {
-        const image = new Image();
-        image.onload = function () {
-          const canvas = document.createElement('canvas');
-          const ctx = canvas.getContext('2d');
-          canvas.width = image.width;
-          canvas.height = image.height;
-          ctx.drawImage(image, 0, 0, image.width, image.height);
-          canvas.toBlob(function (blob) {
-            if (!blob) return reject(new Error('压缩失败'));
-            const baseName = file.name.replace(/\\.[^.]+$/, '') || 'image';
-            resolve(new File([blob], baseName + '.jpg', { type: 'image/jpeg' }));
-          }, 'image/jpeg', quality);
-        };
-        image.onerror = function () { reject(new Error('图片解码失败')); };
-        const reader = new FileReader();
-        reader.onload = function (e) { image.src = e.target.result; };
-        reader.onerror = function () { reject(new Error('文件读取失败')); };
-        reader.readAsDataURL(file);
-      });
+    async function compressImage(file) {
+      // 保留 PNG 中的透明度、调色板和动画。无法确认时保留原文件。
+      if (file.type === 'image/png') {
+        const header = new Uint8Array(await file.slice(0, 65536).arrayBuffer());
+        if (![0, 2].includes(header[25])) return file;
+        const chunks = new TextDecoder('latin1').decode(header).split('IDAT');
+        if (chunks.length < 2 || /acTL|tRNS/.test(chunks[0])) return file;
+      }
+      const bitmap = await createImageBitmap(file);
+      const canvas = document.createElement('canvas');
+      try {
+        const scale = Math.min(1, 4096 / Math.max(bitmap.width, bitmap.height));
+        canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+        canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+        canvas.getContext('2d').drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.75));
+        if (!blob || blob.size >= file.size) return file;
+        const name = file.name.replace(/\\.[^.]+$/, '') || 'image';
+        return new File([blob], name + '.jpg', { type: 'image/jpeg' });
+      } finally {
+        bitmap.close();
+        canvas.width = canvas.height = 0;
+      }
     }
 
-    function sendFile(file) {
+    function sendFile(file, task, signal) {
       const form = new FormData();
       form.append('file', file, file.name);
       return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
+        const abort = () => xhr.abort();
+        signal.addEventListener('abort', abort);
+        xhr.onloadend = () => signal.removeEventListener('abort', abort);
+        xhr.upload.onprogress = event => {
+          if (!event.lengthComputable) return;
+          const percent = Math.floor(100 * event.loaded / event.total);
+          task.progress.value = percent;
+          task.state.textContent = percent === 100 ? '服务器处理中' : '上传中 ' + percent + '%';
+        };
         xhr.onload = () => {
           let result;
           try { result = JSON.parse(xhr.responseText); } catch {}
           if (xhr.status >= 200 && xhr.status < 300 && result?.data) resolve(result.data);
           else reject(new Error(result?.error || '上传失败 HTTP ' + xhr.status));
         };
+        xhr.onabort = () => reject(signal.reason);
         xhr.onerror = () => reject(new Error('网络错误，请检查网络连接'));
         xhr.ontimeout = () => reject(new Error('上传超时，请重试'));
         xhr.open('POST', '/upload');
@@ -832,27 +778,68 @@ async function handleRootRequest(request, config, ctx) {
       });
     }
 
-    async function uploadFile({ file, compress }) {
+    function removeTask(task) {
+      tasks.delete(task);
+      if (task.previewURL) URL.revokeObjectURL(task.previewURL);
+      task.row.remove();
+      updateFileLinkDisplay();
+    }
+
+    function finishTask(task, message, retryable) {
+      task.state.textContent = message;
+      task.progress.hidden = true;
+      task.row.classList.toggle('failed', retryable);
+      task.retry.hidden = !retryable;
+      task.action.textContent = '移除';
+      task.controller = null;
+    }
+
+    async function uploadFile(task) {
+      const { file, compress, controller } = task;
+      const signal = controller.signal;
       if (!file.size || file.size > maxSize) throw new Error('文件为空或超过 ' + maxSize / 1048576 + ' MB');
+      task.state.textContent = '正在检查文件';
       const key = await uploadKey(file, compress);
-      if (pending.has(key)) return;
+      signal.throwIfAborted();
+      if (pending.has(key)) {
+        finishTask(task, '相同文件正在上传', true);
+        return;
+      }
       pending.add(key);
       try {
-        let url = await cachedLink(key);
+        let url = !task.force && await cachedLink(key, signal);
+        signal.throwIfAborted();
+        const reused = Boolean(url);
+        let payload = file;
         if (!url) {
-          const payload = compress ? await compressImage(file) : file;
-          url = await sendFile(payload);
+          if (compress) {
+            task.state.textContent = '等待压缩';
+            const work = compressionTail.then(() => {
+              signal.throwIfAborted();
+              task.state.textContent = '正在压缩';
+              return compressImage(file);
+            });
+            compressionTail = work.then(() => {}, () => {});
+            payload = await work;
+          }
+          signal.throwIfAborted();
+          task.state.textContent = '准备上传';
+          url = await sendFile(payload, task, signal);
           const timestamp = new Date().toLocaleString('zh-CN', { hour12: false });
+          uploadCache.delete(key);
           uploadCache.set(key, { hash: key, url, fileName: file.name, timestamp });
           persistHistory();
-          showToast('上传成功', 'success');
-        } else {
-          showToast('已复用历史链接', 'info');
         }
-        if (!originalImageURLs.includes(url)) {
-          originalImageURLs.push(url);
-          addThumbnail(file, url);
+        task.url = url;
+        task.file = null;
+        if (payload.type.startsWith('image/') && payload.type !== 'image/svg+xml') {
+          const img = document.createElement('img');
+          img.alt = '';
+          img.loading = 'lazy';
+          img.src = task.previewURL = URL.createObjectURL(payload);
+          task.preview.replaceChildren(img);
         }
+        finishTask(task, reused ? '已复用历史链接' : '上传成功', false);
         updateFileLinkDisplay();
       } finally {
         pending.delete(key);
@@ -861,8 +848,11 @@ async function handleRootRequest(request, config, ctx) {
 
     function drainQueue() {
       while (active < 4 && queue.length) {
+        const task = queue.shift();
         active++;
-        uploadFile(queue.shift()).catch(err => showToast(err.message, 'error')).finally(() => {
+        uploadFile(task).catch(err => {
+          finishTask(task, task.controller?.signal.aborted ? '已取消' : err.message, true);
+        }).finally(() => {
           active--;
           drainQueue();
         });
@@ -871,12 +861,53 @@ async function handleRootRequest(request, config, ctx) {
       document.getElementById('progressText').textContent = '处理中 ' + active + ' 个，等待 ' + queue.length + ' 个';
     }
 
+    function enqueue(task) {
+      task.controller = new AbortController();
+      task.state.textContent = '排队中';
+      task.row.classList.remove('failed');
+      task.progress.hidden = false;
+      task.progress.value = 0;
+      task.retry.hidden = true;
+      task.action.textContent = '取消';
+      queue.push(task);
+      drainQueue();
+    }
+
     function handleFiles(files) {
       for (const file of files) {
-        const compress = enableCompression && file.type.startsWith('image/') && file.type !== 'image/gif';
-        queue.push({ file, compress });
+        const row = document.createElement('div');
+        row.className = 'task';
+        row.innerHTML = '<div class="task-preview"></div>' +
+          '<div><div class="task-name"></div><span class="task-state"></span><progress max="100" value="0"></progress></div>' +
+          '<div class="task-actions"><button type="button" hidden>重试</button><button type="button">取消</button></div>';
+        const [retry, action] = row.querySelectorAll('button');
+        const task = {
+          row, retry, action, file,
+          compress: enableCompression && ['image/jpeg', 'image/png', 'image/bmp'].includes(file.type),
+          force: document.getElementById('forceUpload').checked,
+          preview: row.querySelector('.task-preview'),
+          state: row.querySelector('.task-state'),
+          progress: row.querySelector('progress')
+        };
+        task.preview.textContent = file.name.split('.').pop().slice(0, 4).toUpperCase();
+        row.querySelector('.task-name').textContent = file.name;
+        task.progress.setAttribute('aria-label', file.name);
+        retry.onclick = () => enqueue(task);
+        action.onclick = () => {
+          if (!task.controller) return removeTask(task);
+          task.controller.abort();
+          task.state.textContent = '正在取消';
+          const index = queue.indexOf(task);
+          if (index !== -1) {
+            queue.splice(index, 1);
+            finishTask(task, '已取消', true);
+            drainQueue();
+          }
+        };
+        tasks.add(task);
+        document.getElementById('taskList').appendChild(row);
+        enqueue(task);
       }
-      drainQueue();
     }
 
     const fileInput = document.getElementById('fileInput');
@@ -930,53 +961,54 @@ async function handleRootRequest(request, config, ctx) {
 
     document.querySelectorAll('#formatButtons .btn').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        const format = btn.dataset.format;
-        const urls = originalImageURLs.map(function (u) { return u.trim(); }).filter(function (u) { return u; });
-        if (urls.length === 0) return;
-        const formatted = formatLinks(urls, format);
-        document.getElementById('fileLink').value = formatted;
-        adjustTextareaHeight(document.getElementById('fileLink'));
+        currentFormat = btn.dataset.format;
+        displayLinks(historyLink && isCacheVisible ? [historyLink] : selectedLinks());
+        const formatted = document.getElementById('fileLink').value;
+        if (!formatted) return;
         copyToClipboard(formatted);
       });
     });
 
+    let historyLink;
     document.getElementById('viewCacheBtn').addEventListener('click', function () {
-      const cacheContent = document.getElementById('cacheContent');
-      if (isCacheVisible) {
-        cacheContent.hidden = true;
-        isCacheVisible = false;
-        if (originalImageURLs.length) updateFileLinkDisplay();
-        else hideButtonsAndTextarea();
-      } else {
-        renderCacheContent();
-        cacheContent.hidden = false;
-        isCacheVisible = true;
-      }
+      isCacheVisible = !isCacheVisible;
+      document.getElementById('cacheContent').hidden = !isCacheVisible;
+      historyLink = null;
+      if (isCacheVisible) renderCacheContent();
+      else updateFileLinkDisplay();
     });
 
     function renderCacheContent() {
-      const cacheContent = document.getElementById('cacheContent');
-      cacheContent.innerHTML = '';
-      if (uploadCache.size === 0) {
-        const empty = document.createElement('div');
-        empty.className = 'cache-empty';
-        empty.textContent = '还没有记录哦！';
-        cacheContent.appendChild(empty);
+      const content = document.getElementById('cacheContent');
+      content.replaceChildren();
+      if (!uploadCache.size) {
+        content.textContent = '暂无记录';
         return;
       }
-      const reversed = Array.from(uploadCache.values()).reverse();
-      reversed.forEach(function (item) {
-        const div = document.createElement('div');
-        div.className = 'cache-item';
-        div.textContent = item.timestamp + ' - ' + item.fileName;
-        div.addEventListener('click', function () {
-          document.getElementById('fileLink').value = item.url;
-          document.getElementById('formatButtons').hidden = false;
-          document.getElementById('linkGroup').hidden = false;
-          adjustTextareaHeight(document.getElementById('fileLink'));
-        });
-        cacheContent.appendChild(div);
-      });
+      const actions = document.createElement('div');
+      actions.className = 'history-actions';
+      actions.textContent = '本地记录 ' + uploadCache.size + ' 条';
+      const clear = document.createElement('button');
+      clear.textContent = '清空本地记录';
+      clear.onclick = () => {
+        if (!confirm('清空本机历史记录？已上传的文件将保留。')) return;
+        uploadCache.clear();
+        historyLink = null;
+        persistHistory();
+        updateFileLinkDisplay();
+      };
+      actions.appendChild(clear);
+      content.appendChild(actions);
+      for (const item of Array.from(uploadCache.values()).reverse()) {
+        const button = document.createElement('button');
+        button.className = 'cache-item';
+        button.textContent = item.timestamp + ' - ' + item.fileName;
+        button.onclick = () => {
+          historyLink = item.url;
+          displayLinks([historyLink]);
+        };
+        content.appendChild(button);
+      }
     }
 
     refreshCompressionBtn();
@@ -987,6 +1019,11 @@ async function handleRootRequest(request, config, ctx) {
 </html>
   `, 'text/html;charset=UTF-8', CACHE_CONFIG.HTML);
 
+  if (config.enableAuth) {
+    response.headers.set('Cache-Control', 'private, no-store');
+    response.headers.delete('CDN-Cache-Control');
+    return response;
+  }
   return cacheResponse(ctx, cacheKey, response);
 }
 
@@ -1138,7 +1175,7 @@ async function generateAdminPage(DATABASE, page = 1) {
         });
         const result = await response.json();
         if (!response.ok && response.status !== 404) throw new Error(result.error || '删除失败');
-        if (result.warning || result.message) alert(result.warning || result.message);
+        if (result.warning || result.message) alert([result.message, result.warning].filter(Boolean).join('\\n'));
         // 由服务端按实际总数修正页码并补齐当前页。
         window.location.reload();
       } catch (err) {
@@ -1270,7 +1307,7 @@ async function fetchMediaData(database, limit, offset) {
 }
 
 async function handleUploadRequest(request, config) {
-  if (config.enableAuth && !authenticate(request, config.username, config.password)) {
+  if (!canUpload(request, config)) {
     return unauthorizedResponse();
   }
 
@@ -1356,16 +1393,76 @@ async function telegramRequest(config, method, options = {}) {
   return { error: jsonResponse({ error: 'Telegram 服务请求失败' }, 502) };
 }
 
+// 仅支持单段。多段或不符合规范的 Range 按普通 GET 处理。
+function parseRange(value, size) {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(value);
+  if (!match || (!match[1] && !match[2]) || !Number.isSafeInteger(size) || size <= 0) return null;
+  const start = match[1] ? Number(match[1]) : Math.max(0, size - Number(match[2]));
+  const end = match[1] && match[2] ? Math.min(size - 1, Number(match[2])) : size - 1;
+  return { start, end, size };
+}
+
+function unsatisfiable(size) {
+  return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
+}
+
+// 上游忽略 Range 时逐块跳过前缀，读完所需字节即停止下载。
+function partialResponse(response, range) {
+  const { start, end, size } = range;
+  const reader = response.body.getReader();
+  let offset = 0;
+  const body = new ReadableStream({
+    async pull(controller) {
+      while (offset <= end) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error('文件流提前结束');
+        const previous = offset;
+        offset += value.byteLength;
+        if (offset <= start) continue;
+        controller.enqueue(value.subarray(Math.max(0, start - previous), end + 1 - previous));
+        if (offset > end) {
+          controller.close();
+          await reader.cancel();
+        }
+        return;
+      }
+    },
+    cancel(reason) { return reader.cancel(reason); }
+  });
+  const headers = new Headers(response.headers);
+  headers.set('Content-Range', `bytes ${start}-${end}/${size}`);
+  headers.set('Content-Length', String(end - start + 1));
+  return new Response(body, { status: 206, headers });
+}
+
+function clientMedia(response) {
+  const result = new Response(response.body, response);
+  result.headers.set('Cache-Control', 'public, max-age=0, must-revalidate');
+  result.headers.delete('Cache-Tag');
+  result.headers.delete('CDN-Cache-Control');
+  return result;
+}
+
 async function handleImageRequest(request, config, ctx) {
   const url = new URL(request.url);
   const ext = getFileExtension(url.pathname);
   const requestedUrl = url.origin + url.pathname;
   const cacheKey = new Request(requestedUrl);
+  const rangeHeader = request.headers.get('Range');
+  const range = /^bytes=(?:\d+-\d*|-\d+)$/i.test(rangeHeader) ? rangeHeader : null;
 
-  // 历史记录复用前通过 HEAD 直接核对映射，避免已删除的链接被本地缓存恢复。
+  // HEAD 直接核对映射，避免历史记录恢复已删除的链接。
   if (request.method === 'GET') {
-    const cached = await readCache(cacheKey);
-    if (cached) return cached;
+    const matchKey = range ? new Request(cacheKey, { headers: { Range: range } }) : cacheKey;
+    const cached = await readCache(matchKey);
+    if (cached) {
+      const part = range && cached.status === 200 && parseRange(range, Number(cached.headers.get('Content-Length')));
+      if (part && part.start > part.end) {
+        cached.body?.cancel().catch(() => {});
+        return unsatisfiable(part.size);
+      }
+      return clientMedia(part ? partialResponse(cached, part) : cached);
+    }
   }
   const result = await config.database.prepare('SELECT fileId FROM media WHERE url = ?')
     .bind(requestedUrl).first();
@@ -1378,23 +1475,32 @@ async function handleImageRequest(request, config, ctx) {
   if (info.error) return info.error;
   const filePath = info.result.file_path;
   if (!filePath) return new Response('获取文件路径失败', { status: 502 });
+  const knownRange = parseRange(range, info.result.file_size);
+  if (knownRange && knownRange.start > knownRange.end) return unsatisfiable(knownRange.size);
   let response;
   try {
     response = await fetch(`https://api.telegram.org/file/bot${config.tgBotToken}/${filePath}`, {
+      headers: range ? { Range: range } : {},
       signal: AbortSignal.timeout(100000)
     });
   } catch {
     return new Response('文件服务暂时不可用', { status: 502 });
   }
-  if (!response.ok) return new Response('获取文件内容失败', { status: 502 });
+  if (response.status === 416 && range) {
+    const headers = new Headers();
+    if (response.headers.has('Content-Range')) headers.set('Content-Range', response.headers.get('Content-Range'));
+    return new Response(null, { status: 416, headers });
+  }
+  if (![200, 206].includes(response.status) || !response.body) return new Response('获取文件内容失败', { status: 502 });
 
-  const contentType = getContentType(ext);
-  const headers = new Headers(response.headers);
-  headers.set('Content-Type', contentType);
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Cache-Control', `public, max-age=${CACHE_CONFIG.IMAGE}, immutable`);
-  headers.set('CDN-Cache-Control', `public, max-age=${CACHE_CONFIG.IMAGE}`);
-
+  const headers = new Headers({
+    'Content-Type': getContentType(ext),
+    'X-Content-Type-Options': 'nosniff',
+    'Accept-Ranges': 'bytes'
+  });
+  for (const name of ['Content-Length', 'Content-Range', 'Last-Modified', 'ETag']) {
+    if (response.headers.has(name)) headers.set(name, response.headers.get(name));
+  }
   if (ext === 'svg') {
     headers.set('Content-Disposition', 'attachment');
     headers.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:");
@@ -1402,11 +1508,21 @@ async function handleImageRequest(request, config, ctx) {
     headers.set('Content-Disposition', 'inline');
   }
 
-  const responseToCache = new Response(response.body, {
-    status: 200,
-    headers
-  });
-  return cacheResponse(ctx, cacheKey, responseToCache);
+  const media = new Response(response.body, { status: response.status, headers });
+  if (media.status === 206) return clientMedia(media);
+  const part = parseRange(range, Number(headers.get('Content-Length')) || info.result.file_size);
+  if (part) {
+    if (part.start > part.end) {
+      media.body.cancel().catch(() => {});
+      return unsatisfiable(part.size);
+    }
+    return clientMedia(partialResponse(media, part));
+  }
+
+  const ttl = config.zoneId && config.purgeToken ? CACHE_CONFIG.IMAGE : 300;
+  media.headers.set('Cache-Control', `public, max-age=${ttl}`);
+  media.headers.set('Cache-Tag', mediaTag(requestedUrl));
+  return clientMedia(cacheResponse(ctx, cacheKey, media));
 }
 
 async function handleBingImagesRequest(ctx) {
@@ -1432,6 +1548,29 @@ async function handleBingImagesRequest(ctx) {
   return cacheResponse(ctx, cacheKey, response);
 }
 
+function mediaTag(url) {
+  return 'media-' + encodeURIComponent(new URL(url).pathname);
+}
+
+async function purgeMedia(urls, config) {
+  const local = await Promise.allSettled(urls.map(url => caches.default.delete(new Request(url))));
+  if (local.some(item => item.status === 'rejected')) console.warn('部分本地缓存清理失败');
+  if (!config.zoneId || !config.purgeToken) {
+    return '未配置全局清理，其他节点可能在缓存过期前继续提供文件。';
+  }
+  try {
+    const response = await fetch(`https://api.cloudflare.com/client/v4/zones/${config.zoneId}/purge_cache`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + config.purgeToken, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tags: urls.map(mediaTag) }),
+      signal: AbortSignal.timeout(10000)
+    });
+    if (response.ok && (await response.json()).success) return;
+  } catch {}
+  console.warn('全局缓存清理未确认');
+  return '全局缓存清理未确认，请检查 Cloudflare 配置并重试清理。';
+}
+
 async function handleDeleteImagesRequest(request, config) {
   if (!authenticate(request, config.username, config.password)) {
     return unauthorizedResponse();
@@ -1445,7 +1584,11 @@ async function handleDeleteImagesRequest(request, config) {
     return jsonResponse({ error: '每次需选择 1 至 50 项' }, 400);
   }
   const keysToDelete = [...new Set(keys)];
-  if (!keysToDelete.every(url => typeof url === 'string' && url.startsWith(`https://${config.domain}/`))) {
+  if (!keysToDelete.every(url => {
+    if (typeof url !== 'string' || !url.startsWith(`https://${config.domain}/`)) return false;
+    const parsed = new URL(url);
+    return parsed && parsed.origin + parsed.pathname === url && ALLOWED_EXTENSIONS.has(getFileExtension(url));
+  })) {
     return jsonResponse({ error: '包含无效的文件地址' }, 400);
   }
   try {
@@ -1453,8 +1596,7 @@ async function handleDeleteImagesRequest(request, config) {
     const result = await config.database.prepare(`DELETE FROM media WHERE url IN (${placeholders})`)
       .bind(...keysToDelete).run();
     const deleted = result.meta.changes;
-    const purged = await Promise.allSettled(keysToDelete.map(url => caches.default.delete(new Request(url))));
-    const warning = purged.some(item => item.status === 'rejected') ? '数据库已处理，部分缓存清理失败' : undefined;
+    const warning = await purgeMedia(keysToDelete, config);
     return jsonResponse({
       deleted, warning, message: deleted ? `已删除 ${deleted} 项` : '未找到要删除的项'
     }, deleted ? 200 : 404);
