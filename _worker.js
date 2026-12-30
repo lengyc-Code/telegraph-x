@@ -1,3 +1,30 @@
+/*!
+MIT License
+
+Copyright (c) 2026 lengyc
+Copyright (c) 2024 0-RTT
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+
+const PROJECT_NAME = 'telegraph-x';
+
 // 文件类型统一用于上传检查、文件选择、响应头和图库预览。文件头检查不代替完整解码。
 const MEDIA_TYPES = new Map([
   ['jpg',  { mime: 'image/jpeg', matches: s => s.startsWith('\xff\xd8\xff') }],
@@ -87,7 +114,7 @@ function jsonResponse(data, status = 200) {
 function unauthorizedResponse() {
   return new Response('Unauthorized', {
     status: 401,
-    headers: { 'WWW-Authenticate': 'Basic realm="Telegraph", charset="UTF-8"' }
+    headers: { 'WWW-Authenticate': `Basic realm="${PROJECT_NAME}", charset="UTF-8"` }
   });
 }
 
@@ -551,7 +578,7 @@ async function handleBingImagesRequest(origin, ctx) {
 const LINK_HELPERS = String.raw`
     function deletionChannel() {
       try {
-        return new BroadcastChannel('telegraph-deleted');
+        return new BroadcastChannel('${PROJECT_NAME}-deleted');
       } catch {
         return null;
       }
@@ -602,9 +629,9 @@ async function handleRootRequest(request, config, ctx) {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="Telegraph图床-基于Workers的图床服务">
-<meta name="keywords" content="Telegraph图床,Workers图床,Telegram,图床,Cloudflare,Workers">
-<title>Telegraph图床-基于Workers的图床服务</title>
+<meta name="description" content="${PROJECT_NAME} 是基于 Cloudflare Workers 和 Telegram 的图床，支持批量上传图片和视频，复制直链、Markdown 或 BBCode。">
+<meta name="keywords" content="${PROJECT_NAME},图床,图片上传,视频托管,Cloudflare Workers,Telegram">
+<title>${PROJECT_NAME} 图床 · 图片与视频上传</title>
 <link rel="icon" href="data:,">
 <style>
   * { box-sizing: border-box; }
@@ -871,6 +898,9 @@ async function handleRootRequest(request, config, ctx) {
     .toast-container { top: 10px; right: 10px; left: 10px; }
     .toast { max-width: none; }
   }
+  @media (max-width: 420px) {
+    .title { margin-right: 70px; font-size: min(6vw, 24px); }
+  }
 </style>
 </head>
 <body>
@@ -878,7 +908,7 @@ async function handleRootRequest(request, config, ctx) {
   <div class="background" id="bg2" style="opacity: 0;"></div>
 
   <div class="card">
-    <div class="title">Telegraph图床</div>
+    <div class="title">${PROJECT_NAME} 图床</div>
 
     <button type="button" class="icon-btn" id="viewCacheBtn" title="查看历史记录" aria-label="查看历史记录">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -932,8 +962,8 @@ async function handleRootRequest(request, config, ctx) {
     <div class="cache-content" id="cacheContent" hidden></div>
 
     <p class="project-link">
-      项目开源于 GitHub -
-      <a href="https://github.com/0-RTT/telegraph" target="_blank" rel="noopener noreferrer">0-RTT/telegraph</a>
+      由 <a href="https://github.com/lengyc-Code/telegraph-x" target="_blank" rel="noopener noreferrer">lengyc</a> 维护
+      · <a href="https://opensource.org/license/mit" target="_blank" rel="noopener noreferrer">MIT 许可证</a>
     </p>
   </div>
 
@@ -1559,7 +1589,7 @@ async function generateAdminPage(config, page) {
   <!DOCTYPE html>
   <html>
   <head>
-    <title>图库</title>
+    <title>图库管理 · ${PROJECT_NAME}</title>
     <link rel="icon" href="data:,">
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
