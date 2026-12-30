@@ -672,20 +672,64 @@ async function handleRootRequest(request, config, ctx) {
     position: relative;
   }
 
+  .card-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 20px;
+  }
   .title {
+    margin-right: auto;
     font-size: 28px;
     font-weight: 700;
     background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
     -webkit-background-clip: text;
     background-clip: text;
     -webkit-text-fill-color: transparent;
-    margin-bottom: 20px;
     letter-spacing: 0.5px;
   }
 
+  .compression-switch {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 0;
+    color: #565f79;
+    font-size: 14px;
+    white-space: nowrap;
+    cursor: pointer;
+  }
+  .compression-switch input {
+    appearance: none;
+    width: 36px;
+    height: 20px;
+    margin: 0;
+    padding: 3px;
+    border-radius: 10px;
+    background: #8992a6;
+    cursor: pointer;
+  }
+  .compression-switch input::before {
+    content: '';
+    display: block;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #fff;
+  }
+  .compression-switch input:checked { background: #667eea; }
+  .compression-switch input:checked::before { transform: translateX(16px); }
+  .compression-switch input:focus-visible { outline: 2px solid #667eea; outline-offset: 2px; }
+  @media (prefers-reduced-motion: no-preference) {
+    .compression-switch input { transition: background-color 0.2s ease; }
+    .compression-switch input::before { transition: transform 0.2s ease; }
+  }
+  @media (forced-colors: active) {
+    .compression-switch input { appearance: auto; }
+    .compression-switch input::before { content: none; }
+  }
+
   .icon-btn {
-    position: absolute;
-    top: 15px;
     background: none;
     border: none;
     color: rgba(102, 126, 234, 0.5);
@@ -698,8 +742,6 @@ async function handleRootRequest(request, config, ctx) {
   .icon-btn:hover { color: #667eea; transform: scale(1.1); }
   .icon-btn:focus-visible { outline: 2px solid #667eea; outline-offset: 2px; border-radius: 6px; }
   .icon-btn svg { width: 22px; height: 22px; display: block; }
-  #viewCacheBtn { right: 15px; }
-  #compressionToggleBtn { right: 55px; }
 
   .upload-area {
     display: block;
@@ -899,7 +941,9 @@ async function handleRootRequest(request, config, ctx) {
     .toast { max-width: none; }
   }
   @media (max-width: 420px) {
-    .title { margin-right: 70px; font-size: min(6vw, 24px); }
+    body { padding: 12px; }
+    .card-header { gap: 8px; }
+    .title { font-size: 5.5vw; letter-spacing: normal; }
   }
 </style>
 </head>
@@ -908,20 +952,19 @@ async function handleRootRequest(request, config, ctx) {
   <div class="background" id="bg2" style="opacity: 0;"></div>
 
   <div class="card">
-    <div class="title">${PROJECT_NAME} 图床</div>
-
-    <button type="button" class="icon-btn" id="viewCacheBtn" title="查看历史记录" aria-label="查看历史记录">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="10"/>
-        <polyline points="12 6 12 12 16 14"/>
-      </svg>
-    </button>
-
-    <button type="button" class="icon-btn" id="compressionToggleBtn" aria-label="切换压缩">
-      <svg id="compressIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>
-      </svg>
-    </button>
+    <div class="card-header">
+      <div class="title">${PROJECT_NAME} 图床</div>
+      <label class="compression-switch" title="上传前压缩图片">
+        压缩
+        <input type="checkbox" role="switch" id="enableCompression" checked>
+      </label>
+      <button type="button" class="icon-btn" id="viewCacheBtn" title="查看历史记录" aria-label="查看历史记录">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="10"/>
+          <polyline points="12 6 12 12 16 14"/>
+        </svg>
+      </button>
+    </div>
 
     <label class="upload-area" id="uploadArea">
       <svg class="upload-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -979,7 +1022,6 @@ async function handleRootRequest(request, config, ctx) {
     let currentFormat = 'url';
     let compressionTail = Promise.resolve();
     let isCacheVisible = false;
-    let enableCompression = true;
     const maxSize = ${config.maxSize};
     const mediaOrigin = ${JSON.stringify('https://' + config.domain)};
     const extensions = ${JSON.stringify([...MEDIA_TYPES.keys()])};
@@ -1010,26 +1052,6 @@ async function handleRootRequest(request, config, ctx) {
       if (duration > 0) timer = setTimeout(close, duration);
       return { close: close };
     }
-
-    const COMPRESS_PATH = '<path d="M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"/>';
-    const EXPAND_PATH   = '<path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>';
-
-    function refreshCompressionBtn() {
-      const icon = document.getElementById('compressIcon');
-      const btn = document.getElementById('compressionToggleBtn');
-      if (enableCompression) {
-        icon.innerHTML = COMPRESS_PATH;
-        btn.title = '点击关闭压缩';
-      } else {
-        icon.innerHTML = EXPAND_PATH;
-        btn.title = '点击开启压缩';
-      }
-    }
-
-    document.getElementById('compressionToggleBtn').addEventListener('click', function () {
-      enableCompression = !enableCompression;
-      refreshCompressionBtn();
-    });
 
     async function fetchBingImages() {
       try {
@@ -1375,6 +1397,7 @@ async function handleRootRequest(request, config, ctx) {
     }
 
     function handleFiles(files) {
+      const enableCompression = document.getElementById('enableCompression').checked;
       for (const file of files) {
         const row = document.createElement('div');
         row.className = 'task';
@@ -1520,7 +1543,6 @@ async function handleRootRequest(request, config, ctx) {
       }
     }
 
-    refreshCompressionBtn();
     setBackgroundImages();
   })();
   </script>
